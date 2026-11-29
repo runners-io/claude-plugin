@@ -60,6 +60,13 @@ if [ "${RUNNERS_IO_NO_SETUP_CHECKS:-}" = 1 ]; then
   printf '{"systemMessage":"%s"}\n' "$line"
   exit 0
 fi
-context="runners.io plugin: its hooks and its CI channel run on Node.js 20 or later, and $have (on the PATH Claude Code runs hooks with). The user has been shown one line saying so. Once in this session, early and at a natural moment, offer to help install it, and ask first: on macOS \`brew install node\`; on Windows \`winget install OpenJS.NodeJS.LTS\`; on Linux the distribution's package, or nvm (https://github.com/nvm-sh/nvm); https://nodejs.org has installers for all three. A command that needs sudo or an administrator prompt is the user's to run: give it to them to type in the prompt as \`! <command>\`. Claude Code must be restarted afterwards. If the user says no, do not offer it again in this session."
+context="runners.io plugin: its hooks and its CI channel run on Node.js 20 or later, and $have (on the PATH"
+context="$context Claude Code runs hooks with). The user has been shown one line saying so. Once in this session,"
+context="$context early and at a natural moment, offer to help install it, and ask first: on macOS \`brew install"
+context="$context node\`; on Windows \`winget install OpenJS.NodeJS.LTS\`; on Linux the distribution's package, or nvm"
+context="$context (https://github.com/nvm-sh/nvm); https://nodejs.org has installers for all three. A command that"
+context="$context needs sudo or an administrator prompt is the user's to run: give it to them to type in the prompt as"
+context="$context \`! <command>\`. Claude Code must be restarted afterwards. If the user says no, do not offer it"
+context="$context again in this session."
 printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$line" "$context"
 exit 0

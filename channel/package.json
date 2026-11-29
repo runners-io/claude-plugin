@@ -1,6 +1,6 @@
 {
   "name": "runners-io-claude-channel",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": true,
   "description": "The runners.io CI channel for Claude Code: a stdio MCP server that reads pull requests' CI from GitHub with the user's own login and pushes changes into the session.",
   "license": "MIT",
@@ -9,11 +9,18 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node20 --legal-comments=none --banner:js='#!/usr/bin/env node' --outfile=dist/runners-io-channel.mjs",
+    "build": "node build.mjs",
+    "verify-bundle": "git ls-files --error-unmatch dist/runners-io-channel.mjs && git diff --exit-code --stat -- dist/",
+    "lint": "biome check --formatter-enabled=false ..",
+    "format": "biome format --write ..",
+    "format:check": "biome format ..",
     "typecheck": "tsc --noEmit -p .",
-    "test": "node --test --test-timeout=180000 test/*.test.ts test/*.test.mjs"
+    "test": "node --test --test-timeout=180000 \"test/**/*.test.ts\" \"test/**/*.test.mjs\"",
+    "test:node20": "node --test --test-timeout=180000 test/bundle/bundle.test.mjs test/bundle/doctor.test.mjs test/bundle/proxy-bundle.test.mjs test/bundle/telemetry-bundle.test.mjs test/hooks/readiness.test.mjs test/hooks/node-wrapper.test.mjs test/hooks/session-start.test.mjs test/hooks/telemetry-hook.test.mjs test/unit/telemetry.test.mjs",
+    "check": "npm run lint && npm run format:check && npm run typecheck && npm run build && npm run verify-bundle && npm test"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.5.9",
     "@types/node": "22.20.5",
     "esbuild": "0.28.2",
     "typescript": "5.9.3"

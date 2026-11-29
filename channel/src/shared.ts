@@ -1,37 +1,33 @@
 /**
  * The machine-wide store that lets several Claude Code sessions with this channel share their GitHub reads.
  *
- * Without it, every session asked GitHub for the same pull requests on its own, so six sessions watching one
- * PR cost six times the requests, all against the same login's hourly limit. With it, a request path is asked
- * of GitHub at most once per freshness window on this machine:
+ * A request path is asked of GitHub at most once per freshness window on this machine. The session that finds a
+ * stored answer too old takes that path's lease (a lock file holding its pid), asks GitHub with the stored ETag and
+ * writes the answer back. Every other session reads the stored answer. A lease whose process is gone, or that is
+ * older than LEASE_MS, is taken over.
  *
- * - the session that wants a path whose stored answer is too old takes that path's LEASE (a lock file holding
- *   its pid), asks GitHub with the stored ETag, and writes the answer back;
- * - every other session reads the stored answer and makes no request at all;
- * - a lease whose process is gone, or that is older than LEASE_MS, is taken over, so a session that dies
- *   holding one stops nobody.
- *
- * There is one store per GitHub login (the API address and the token, hashed): two logins can see different
- * repositories, so they never share. It lives in `$XDG_CACHE_HOME/runners-io` (else `~/.cache/runners-io`),
- * 0700, with 0600 files, one folder per login named `v<STORE_FORMAT>-<hash>`. It holds no token and no response
- * body: only the fields the channel reads (the values github.ts maps an answer to), the ETag, and the rate limit
- * left. Those fields still name private repositories, branches and workflows, so:
- *
- * - a folder, the cache folder itself or a login's, that is a symlink or is not owned by this user is refused;
- * - a login's folder unused for a day is deleted, with everything in it, whichever login or format it was;
- * - a plugin that changes what an entry holds raises STORE_FORMAT, so it never reads the old shape;
- * - any process of this user can write the folder, so nothing read back is trusted for its shape: an entry dated in
- *   the future is dropped here (FUTURE_SKEW_MS), and github.ts checks each value's fields before using it.
- *
- * Anything that goes wrong with it is not an outage: the session falls back to asking GitHub itself, as it did
- * before the store existed.
+ * There is one store per GitHub login (the API address and the token, hashed), in a 0700 folder with 0600 files. It
+ * holds no token and no response body, but its fields name private repositories, so a folder that is a symlink or is
+ * not owned by this user is refused. Any process of this user can write the folder, so nothing read back is trusted
+ * for its shape. Any failure falls back to asking GitHub directly.
  */
-import { machineError } from "./errors.ts";
-import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { errorMessage } from "../../lib/errors.mjs";
+import { cacheRoot } from "../../lib/paths.mjs";
+import { requireOwnFolder, writeFileAtomic } from "../../lib/private-fs.mjs";
 import { log } from "./log.ts";
 
 /** Raised whenever what a stored entry holds changes; it is part of each login's folder name. */
@@ -41,12 +37,12 @@ export const LEASE_MS = 30_000;
 /** Stored answers are deleted once they are this old. */
 const PRUNE_MS = 24 * 60 * 60_000;
 /**
- * How far ahead of this clock a stored time may be and still be believed: two processes on one machine share a clock,
- * so only a small skew is real. A time further ahead would keep an entry fresh, a lease held, or a rate reading the
- * newest, for ever: whatever wrote it is not the channel, and the entry is dropped.
+ * How far ahead of this clock (ms) a stored time may be and still be believed. A time further ahead would keep an
+ * entry fresh or a lease held for ever, so the entry is dropped.
  */
 export const FUTURE_SKEW_MS = 60_000;
 
+/** One stored GitHub answer: the fields the channel reads and the ETag, never the response body. */
 export interface Stored<T = unknown> {
   readonly path: string;
   readonly etag: string;
@@ -55,10 +51,10 @@ export interface Stored<T = unknown> {
   readonly at: number;
 }
 
-export function defaultSharedRoot(env: NodeJS.ProcessEnv = process.env): string {
-  return join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "runners-io");
-}
+/** Where sessions share their GitHub reads: the plugin's cache folder (lib/paths.mjs). */
+export const defaultSharedRoot = cacheRoot;
 
+/** The cache folder's stores, one per GitHub login. */
 export class SharedStore {
   private readonly root: string;
   private readonly uid: number | undefined;
@@ -83,30 +79,23 @@ export class SharedStore {
     try {
       const dir = join(this.root, id);
       mkdirSync(this.root, { recursive: true, mode: 0o700 });
-      this.mustBeMine(this.root); // before anything is created inside it
+      requireOwnFolder(this.root, this.uid); // before anything is created inside it
       try {
         mkdirSync(dir, { mode: 0o700 });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      this.mustBeMine(dir);
+      requireOwnFolder(dir, this.uid);
       chmodSync(this.root, 0o700);
       chmodSync(dir, 0o700);
       store = new LoginStore(dir, (path) => this.keyFor(path));
       store.prune(Date.now());
       this.pruneLogins(id, Date.now());
     } catch (error) {
-      log(`the shared store cannot be used, so this session asks GitHub itself: ${(error as Error).message}`);
+      log(`the shared store cannot be used, so this session asks GitHub itself: ${errorMessage(error)}`);
     }
     this.logins.set(id, store);
     return store;
-  }
-
-  /** Throws unless `dir` is a real folder (not a symlink) owned by this user. */
-  private mustBeMine(dir: string): void {
-    const s = lstatSync(dir);
-    if (s.isSymbolicLink() || !s.isDirectory()) throw machineError(`${dir} is not a plain folder`);
-    if (this.uid !== undefined && s.uid !== this.uid) throw machineError(`${dir} belongs to another user`);
   }
 
   /** Deletes the other logins' folders (and any old format's) in which nothing has been written for a day. */
@@ -119,11 +108,14 @@ export class SharedStore {
         if (!s.isDirectory() || s.isSymbolicLink() || (this.uid !== undefined && s.uid !== this.uid)) continue;
         const newest = Math.max(s.mtimeMs, ...readdirSync(dir).map((f) => lstatSync(join(dir, f)).mtimeMs));
         if (now - newest > PRUNE_MS) rmSync(dir, { recursive: true, force: true });
-      } catch {}
+      } catch {
+        // Another session may be pruning the same folder: skip what cannot be read or removed.
+      }
     }
   }
 }
 
+/** One login's stored answers, leases and rate readings. */
 export class LoginStore {
   readonly dir: string;
   private readonly keyFor: (path: string) => string;
@@ -158,31 +150,51 @@ export class LoginStore {
           try {
             const held = JSON.parse(readFileSync(file, "utf8")) as { pid?: number; at?: number };
             if (held.pid === process.pid && held.at === now) unlinkSync(file);
-          } catch {}
+          } catch {
+            // The lease is already gone or taken over: nothing to release.
+          }
         };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return () => {}; // no lease to be had: ask anyway
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          // No lease is to be had here, so the caller asks anyway and has nothing to release.
+          return () => {
+            // Nothing was taken.
+          };
+        }
       }
       let held: { pid?: number; at?: number } = {};
       try {
         held = JSON.parse(readFileSync(file, "utf8"));
-      } catch {}
-      const abandoned = typeof held.at !== "number" || now - held.at > LEASE_MS || held.at > now + FUTURE_SKEW_MS || !alive(held.pid);
+      } catch {
+        // An unreadable lease counts as abandoned below.
+      }
+      const abandoned =
+        typeof held.at !== "number" || now - held.at > LEASE_MS || held.at > now + FUTURE_SKEW_MS || !alive(held.pid);
       if (!abandoned) return null;
       try {
         unlinkSync(file);
-      } catch {}
+      } catch {
+        // Another session removed it first.
+      }
     }
     return null;
   }
 
   /**
-   * `file`: rate.json for REST's budget, rate-graphql.json for GraphQL's, which is separate. A reading dated past
-   * `now` + FUTURE_SKEW_MS is null: it would otherwise be the newest for ever.
+   * The stored rate reading. `file` is rate.json for REST's budget and rate-graphql.json for GraphQL's, which is
+   * separate. A reading dated past `now` + FUTURE_SKEW_MS is null.
    */
-  readRate(file = "rate.json", now = Date.now()): { remaining: number; at: number; limit?: number; reset?: number } | null {
+  readRate(
+    file = "rate.json",
+    now = Date.now(),
+  ): { remaining: number; at: number; limit?: number; reset?: number } | null {
     try {
-      const r = JSON.parse(readFileSync(join(this.dir, file), "utf8")) as { remaining?: unknown; at?: unknown; limit?: unknown; reset?: unknown };
+      const r = JSON.parse(readFileSync(join(this.dir, file), "utf8")) as {
+        remaining?: unknown;
+        at?: unknown;
+        limit?: unknown;
+        reset?: unknown;
+      };
       if (typeof r.remaining !== "number" || typeof r.at !== "number" || !Number.isFinite(r.at)) return null;
       if (r.at > now + FUTURE_SKEW_MS) return null;
       return {
@@ -205,17 +217,17 @@ export class LoginStore {
       const p = join(this.dir, name);
       try {
         if (now - statSync(p).mtimeMs > PRUNE_MS) unlinkSync(p);
-      } catch {}
+      } catch {
+        // Another session removed it first.
+      }
     }
   }
 
   private atomic(name: string, text: string): void {
     try {
-      const tmp = join(this.dir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}`);
-      writeFileSync(tmp, text, { mode: 0o600 });
-      renameSync(tmp, join(this.dir, name));
+      writeFileAtomic(join(this.dir, name), text);
     } catch (error) {
-      log(`could not write to the shared store: ${(error as Error).message}`);
+      log(`could not write to the shared store: ${errorMessage(error)}`);
     }
   }
 }

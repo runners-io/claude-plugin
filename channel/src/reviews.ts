@@ -1,21 +1,23 @@
 /**
- * Reviews, review threads and "ready to merge", from ONE GraphQL read of a pull request (github.ts `reviewState`).
+ * Reviews, review threads and "ready to merge", from one GraphQL read of a pull request (github/pulls.ts `reviewState`).
  *
- * REST cannot give these cheaply: the review decision, each thread and whether it is resolved, and GitHub's own
- * "mergeable and passing" (mergeStateStatus, which counts every check, Actions or not, and the review rules) would
- * be several REST reads a look. One GraphQL query returns them all for 1 point of GraphQL's own hourly budget,
- * separate from the REST one the CI reads use. It is read about once a minute (poller.ts), not every pass.
+ * One query returns the review decision, each thread and GitHub's own mergeStateStatus (which counts every check and
+ * the review rules) for 1 point of GraphQL's hourly budget, which is separate from REST's. REST would need several
+ * reads. It is read about once a minute (poller.ts), not every pass.
  *
- * NO TEXT IS KEPT. A review's body and a comment's body are written by whoever can comment, which on a public
- * repository is anyone. Only kinds, logins, file:line, counts and links leave here; Claude reads the text with
- * `gh` itself, as data. Who wrote it is `bot` (an app such as a code-review bot, Dependabot or github-actions),
- * `member` (GitHub says owner, member or collaborator) or `outside`, so a session can weigh a bot's "LGTM" and a
- * stranger's request differently.
+ * No text is kept. A review's body and a comment's body are written by whoever can comment, which on a public
+ * repository is anyone. Only kinds, logins, file:line, counts and links leave here. Claude reads the text with `gh`
+ * itself, as data.
  */
-import { type Change, type Snapshot, outcome } from "./state.ts";
 
+import { type Json, obj, str } from "../../lib/json.mjs";
+import type { Snapshot } from "./events/types.ts";
+import { type Change, outcome } from "./state.ts";
+
+/** Who wrote a review or a thread: an app, an owner, member or collaborator, or anyone else. */
 export type AuthorType = "bot" | "member" | "outside";
 
+/** One reviewer's latest approval or request for changes. It holds no review text. */
 export interface ReviewInfo {
   readonly id: string;
   /** APPROVED or CHANGES_REQUESTED: the latest such review of each reviewer (`latestOpinionatedReviews`). */
@@ -26,6 +28,7 @@ export interface ReviewInfo {
   readonly url?: string;
 }
 
+/** One review thread: where it is, who opened it and whether it is resolved. It holds no comment text. */
 export interface ThreadInfo {
   readonly id: string;
   readonly resolved: boolean;
@@ -38,6 +41,7 @@ export interface ThreadInfo {
   readonly at?: string;
 }
 
+/** One reading of a pull request's reviews, threads and merge state. */
 export interface ReviewState {
   readonly headSha: string;
   /** GitHub's mergeStateStatus: CLEAN, HAS_HOOKS, BLOCKED, BEHIND, DIRTY, UNSTABLE, DRAFT or UNKNOWN. */
@@ -64,9 +68,6 @@ export const REVIEW_QUERY = `query($owner: String!, $name: String!, $number: Int
 const READY = new Set(["CLEAN", "HAS_HOOKS"]);
 const MEMBER = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
-type Json = Record<string, unknown>;
-const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
-const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const nodes = (v: unknown): Json[] => (Array.isArray(obj(v).nodes) ? (obj(v).nodes as unknown[]).map(obj) : []);
 
 function author(node: Json): { login: string; authorType: AuthorType } {
@@ -82,13 +83,15 @@ export function parseReviewState(body: unknown): ReviewState | null {
   if (!str(pr.headRefOid)) return null;
   const reviews = nodes(pr.latestOpinionatedReviews)
     .filter((r) => str(r.id))
-    .map((r): ReviewInfo => ({
-      id: str(r.id),
-      state: str(r.state),
-      ...author(r),
-      ...(str(r.submittedAt) ? { at: str(r.submittedAt) } : {}),
-      ...(str(r.url) ? { url: str(r.url) } : {}),
-    }));
+    .map(
+      (r): ReviewInfo => ({
+        id: str(r.id),
+        state: str(r.state),
+        ...author(r),
+        ...(str(r.submittedAt) ? { at: str(r.submittedAt) } : {}),
+        ...(str(r.url) ? { url: str(r.url) } : {}),
+      }),
+    );
   const threads = nodes(pr.reviewThreads)
     .filter((t) => str(t.id))
     .map((t): ThreadInfo => {
@@ -116,23 +119,29 @@ export function parseReviewState(body: unknown): ReviewState | null {
 export function graphqlRate(body: unknown): { remaining: number; limit: number; reset: number } | null {
   const r = obj(obj(obj(body).data).rateLimit);
   const reset = Date.parse(str(r.resetAt));
-  return typeof r.remaining === "number" && typeof r.limit === "number" && Number.isFinite(reset) ? { remaining: r.remaining, limit: r.limit, reset } : null;
+  return typeof r.remaining === "number" && typeof r.limit === "number" && Number.isFinite(reset)
+    ? { remaining: r.remaining, limit: r.limit, reset }
+    : null;
 }
 
 /**
  * What changed between two readings, and the reading to keep for next time. The first reading (`prev` null) is a
- * baseline. A review is new when its id is: a reviewer's newer review has a new id. A thread is added when its id
- * is new, resolved when it was unresolved. Ready to merge is sent once per head commit.
+ * baseline. A review or a thread is new when its id is. Ready to merge is sent once per head commit.
  */
-export function reviewChanges(prev: ReviewState | null, next: ReviewState, snapshot: Snapshot, settled = true): { changes: Change[]; keep: ReviewState } {
+export function reviewChanges(
+  prev: ReviewState | null,
+  next: ReviewState,
+  snapshot: Snapshot,
+  settled = true,
+): { changes: Change[]; keep: ReviewState } {
   const ready = READY.has(next.mergeState);
   // GitHub's CLEAN can come before CI has finished: a workflow not registered yet, or a check the rules do not
   // require. So ready to merge waits for the head to settle (`settled`, from the poller: its window to register
   // workflows has passed) and for every run on it to have finished, none failed. Until then it is not marked sent.
   const runsDone = snapshot.runs.every((r) => r.status === "completed" && outcome(r.conclusion) !== "failed");
   const fire = ready && settled && runsDone;
-  // The first reading is a baseline: a PR already ready is not news. Its head is marked said only when ready to merge
-  // would have fired on it now; CLEAN with a run still queued, marked, lost the ready to merge that run's finish makes.
+  // The first reading is a baseline: a PR already ready is not news. Its head is marked as said only when ready to
+  // merge would fire now, so a CLEAN head with a run still queued keeps its ready to merge for when that run finishes.
   if (!prev) return { changes: [], keep: fire ? { ...next, readySha: next.headSha } : { ...next } };
   const readySha = fire ? next.headSha : prev.headSha === next.headSha ? prev.readySha : undefined;
   const keep: ReviewState = { ...next, ...(readySha ? { readySha } : {}) };
@@ -141,9 +150,15 @@ export function reviewChanges(prev: ReviewState | null, next: ReviewState, snaps
   const seenReviews = new Set(prev.reviews.map((r) => r.id));
   for (const r of next.reviews) {
     if (seenReviews.has(r.id)) continue;
-    const kind = r.state === "APPROVED" ? "pr.approved" : r.state === "CHANGES_REQUESTED" ? "pr.changes_requested" : null;
+    const kind =
+      r.state === "APPROVED" ? "pr.approved" : r.state === "CHANGES_REQUESTED" ? "pr.changes_requested" : null;
     if (!kind) continue;
-    changes.push({ kind, snapshot, review: { login: r.login, authorType: r.authorType, url: r.url, decision: next.reviewDecision ?? undefined }, ...(r.at ? { at: r.at } : {}) });
+    changes.push({
+      kind,
+      snapshot,
+      review: { login: r.login, authorType: r.authorType, url: r.url, decision: next.reviewDecision ?? undefined },
+      ...(r.at ? { at: r.at } : {}),
+    });
   }
   const before = new Map(prev.threads.map((t) => [t.id, t]));
   for (const t of next.threads) {
@@ -158,7 +173,11 @@ export function reviewChanges(prev: ReviewState | null, next: ReviewState, snaps
     });
   }
   if (fire && prev.readySha !== next.headSha) {
-    changes.push({ kind: "pr.ready_to_merge", snapshot, review: { mergeState: next.mergeState, decision: next.reviewDecision ?? undefined, unresolved } });
+    changes.push({
+      kind: "pr.ready_to_merge",
+      snapshot,
+      review: { mergeState: next.mergeState, decision: next.reviewDecision ?? undefined, unresolved },
+    });
   }
   return { changes, keep };
 }

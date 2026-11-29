@@ -1,30 +1,29 @@
 /**
  * A clone that is a fork.
  *
- * The pull request for a fork's branch usually lives on the repository it was forked from (the upstream, or parent),
- * with the fork's branch as its head: `ada:fix-login` on `acme/widgets`. The channel once looked only in the clone's
- * own repository (its `origin`), so in a fork it found nothing and watched nothing.
+ * The pull request for a fork's branch usually lives on the repository it was forked from (the parent), with the
+ * fork's branch as its head: `ada:fix-login` on `acme/widgets`.
  *
- * WHICH REPOSITORY IS THE PARENT is taken from the clone when it says: an `upstream` remote that is a GitHub
- * repository other than origin, which costs no request. Otherwise GitHub is asked, once, whether origin is a fork and
- * of what: one conditional request for the repository itself, kept for the session and shared with the machine's other
- * sessions for PARENT_FRESH_MS. A repository does not become a fork later, so a good answer is never asked for again.
- * When GitHub does not answer, nothing is kept as a no: it is asked again after ASK_AGAIN_MS.
+ * The parent is taken from the clone when it says: an `upstream` remote that is a GitHub repository other than origin,
+ * which costs no request. Otherwise GitHub is asked once whether origin is a fork, and the answer is shared with the
+ * machine's other sessions for PARENT_FRESH_MS. A repository does not become a fork later, so a good answer is kept
+ * for the session. When GitHub does not answer, nothing is kept as a no: it is asked again after ASK_AGAIN_MS.
  *
- * THE BRANCH'S PULL REQUEST is then looked for on the parent first, by the fork owner's name and the branch, and in the
- * clone's own repository after it (a pull request from a branch to the fork itself, which is how a clone that is not a
- * fork has always been watched). The looking happens only while no pull request is watched for the branch, at the pace
- * the poller already keeps for it: in a fork that is two conditional requests where there was one.
+ * The branch's pull request is looked for on the parent first, by the fork owner's name and the branch, then in the
+ * clone's own repository.
  */
-import type { ApiResult, GitHubClient, RepoInfo } from "./github.ts";
 
-/** How long the machine's sessions share one answer about a repository's parent. */
+import type { GitHubClient } from "./github/client.ts";
+import type { ApiResult, RepoInfo } from "./github/types.ts";
+
+/** How long (ms) the machine's sessions share one answer about a repository's parent. */
 export const PARENT_FRESH_MS = 6 * 60 * 60_000;
-/** After an answer GitHub did not give (a timeout, a 5xx, a repository it does not show), it is asked again this much later. */
+/** How long (ms) after GitHub gave no answer (a timeout, a 5xx, a repository it does not show) it is asked again. */
 export const ASK_AGAIN_MS = 10 * 60_000;
-/** The most repositories whose parent one session keeps: a session's folder is in one, and its origin rarely changes. */
+/** The most repositories whose parent one session keeps. */
 const KEPT = 50;
 
+/** A branch's open pull request and the repository it is on. */
 export interface BranchPull {
   readonly repo: string;
   readonly pr: number;
@@ -38,6 +37,7 @@ export interface CloneScope {
 
 const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
+/** Which repository each clone was forked from: one answer for the poller and the tools. */
 export class ForkParents {
   private readonly gh: Pick<GitHubClient, "repoInfo">;
   private readonly now: () => number;
@@ -62,8 +62,8 @@ export class ForkParents {
 
   /**
    * Takes GitHub's answer about a repository from whoever asked (the setup checks' one live call asks the same
-   * question), so it is not asked twice. `info` null: GitHub did not answer, which is kept only for ASK_AGAIN_MS.
-   * Answers the parent.
+   * question), so it is not asked twice, and returns the parent. A null `info` means GitHub did not answer, which is
+   * kept only for ASK_AGAIN_MS.
    */
   learn(repo: string, info: RepoInfo | null): string | null {
     const key = repo.toLowerCase();
@@ -84,7 +84,7 @@ export class ForkParents {
     return this.fromRemote(scope) ?? this.known.get(scope.repo.toLowerCase())?.parent ?? null;
   }
 
-  /** The upstream remote's repository; null when the remote is origin itself; undefined when there is no such remote. */
+  /** The upstream remote's repository. Null when the remote is origin itself, undefined when there is no remote. */
   private fromRemote(scope: CloneScope): string | null | undefined {
     if (!scope.upstream || !scope.repo) return undefined;
     return same(scope.upstream, scope.repo) ? null : scope.upstream;
@@ -93,9 +93,8 @@ export class ForkParents {
 
 /**
  * The open pull request for the clone's branch: on the parent when the clone is a fork and the parent has one, else in
- * the clone's own repository, else null. A parent GitHub does not show to this login has no pull request to watch, so
- * the clone's own repository answers; a parent GitHub did not answer for at all leaves the question open (`retry`),
- * since taking the fork's own pull request then would hide the parent's for as long as it is watched.
+ * the clone's own repository, else null. A parent GitHub did not answer for leaves the question open (`retry`): taking
+ * the fork's own pull request then would hide the parent's for as long as it is watched.
  */
 export async function findBranchPull(
   gh: Pick<GitHubClient, "findOpenPull">,

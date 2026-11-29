@@ -2,9 +2,12 @@ name: ci
 
 # The plugin's checks, on the copy a user installs from. They run on a runners.io runner: the plugin's own CI is run by
 # the service its README's badge names. This is a public repository, so what makes that safe is said here: a pull
-# request from a fork runs nothing (the job's first step refuses it before anything is checked out), the repository
+# request from a fork runs nothing (every job's first step refuses it before anything is checked out), the repository
 # asks a maintainer to approve every outside contributor's workflow run before it starts, each job gets a machine of its
 # own that is destroyed afterwards, and the workflow needs no secrets and has a read-only token.
+#
+# A ruleset requires the check "manifest, bundle and tests" by name. It is a job of its own and not one that `needs`
+# the others: a job is skipped when one it needs fails, and GitHub counts a skipped required check as passing.
 on:
   push:
     branches: [main]
@@ -19,20 +22,80 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    name: lint and format
+    runs-on: runnersio-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - name: Refuse a fork's pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. This is expected, and says nothing about the change: see https://github.com/runners-io/claude-plugin/blob/main/CONTRIBUTING.md"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install the build tools
+        working-directory: channel
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Lint
+        working-directory: channel
+        run: npm run lint
+
+      - name: Check the formatting
+        working-directory: channel
+        run: npm run format:check
+
+  typecheck:
+    name: typecheck
+    runs-on: runnersio-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - name: Refuse a fork's pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. This is expected, and says nothing about the change: see https://github.com/runners-io/claude-plugin/blob/main/CONTRIBUTING.md"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install the build tools
+        working-directory: channel
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Typecheck
+        working-directory: channel
+        run: npm run typecheck
+
   check:
     name: manifest, bundle and tests
     # A pull request from a fork runs nothing here: only pushes, a person's dispatch, and pull requests from a branch
-    # of this repository (which is how a release is published). A fork's pull request FAILS this check at its first
+    # of this repository (which is how a release is published). A fork's pull request fails this check at its first
     # step instead of skipping it: a ruleset requires the check by name, and GitHub counts a skipped one as passing.
     runs-on: runnersio-2vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
-      - name: A pull request from a fork is refused
+      - name: Refuse a fork's pull request
         # Before anything is checked out: nothing of the fork's is fetched or run. Every later step runs only if this
         # one passed.
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
-          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. A maintainer publishes changes from a branch of this repository."
+          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. This is expected, and says nothing about the change: see https://github.com/runners-io/claude-plugin/blob/main/CONTRIBUTING.md"
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,50 +109,91 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: A changed plugin is a new version
-        # A pull request that changes the plugin must raise its version (every field, the check says which), so
-        # each release can be installed and told apart by its version and tag. The check fails, never passes, when
-        # the base is not in the checkout.
+      - name: Require a new version for a changed plugin
+        # An installed copy is cached by its version, so a change under an old version reaches nobody. The check
+        # fails, never passes, when the base is not in the checkout.
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: node scripts/check-plugin.mjs . --against "origin/$BASE_REF"
 
-      - name: Install the channel's build tools
+      - name: Check the manifest's promises
+        run: node scripts/check-plugin.mjs
+
+      - name: Install the build tools
         working-directory: channel
         run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Typecheck, rebuild, and require the committed bundle to match
+      - name: Rebuild the bundle
         working-directory: channel
-        run: |
-          set -euo pipefail
-          npm run typecheck
-          # An untracked bundle makes the diff below silently empty: require it tracked first.
-          git ls-files --error-unmatch dist/runners-io-channel.mjs >/dev/null
-          npm run build
-          git diff --exit-code --stat -- dist/
+        run: npm run build
 
-      - name: zsh, so the claude-gh detection is tested against a real zsh (macOS's default shell)
+      - name: Require the committed bundle to equal the rebuild
+        working-directory: channel
+        run: npm run verify-bundle
+
+      - name: Install zsh
+        # The claude-gh detection is tested against a real zsh, the default shell on macOS.
         run: command -v zsh || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
 
-      - name: Tests (Node 24)
+      - name: Test
         working-directory: channel
         run: npm test
+
+  node-20:
+    name: tests on Node 20
+    # The hooks and the bundle are plain JavaScript run by whatever Node.js the user has, so their tests also run on
+    # the oldest one the plugin supports. Node 20 has no proxy support of its own: there the channel's is all there is.
+    runs-on: runnersio-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - name: Refuse a fork's pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. This is expected, and says nothing about the change: see https://github.com/runners-io/claude-plugin/blob/main/CONTRIBUTING.md"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 20
           package-manager-cache: false
 
-      - name: The bundle end to end, the hooks and the setup checks, and the manifest's promises (Node 20)
-        # The hooks are plain JavaScript run by whatever Node.js the user has, so their tests run on the oldest one too.
-        # The proxy test as well: Node 20 has no proxy support of its own, so there the channel's is all there is.
-        run: |
-          set -euo pipefail
-          node scripts/check-plugin.mjs
-          node --test channel/test/bundle.test.mjs channel/test/doctor.test.mjs channel/test/readiness.test.mjs channel/test/node-wrapper.test.mjs channel/test/session-start.test.mjs channel/test/proxy-bundle.test.mjs
+      - name: Install the build tools
+        working-directory: channel
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: claude plugin validate --strict
+      - name: Check the manifest's promises
+        run: node scripts/check-plugin.mjs
+
+      - name: Test the bundle, the hooks and the setup checks
+        working-directory: channel
+        run: npm run test:node20
+
+  validate:
+    name: claude plugin validate
+    runs-on: runnersio-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - name: Refuse a fork's pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This check does not run for a pull request from a fork, so it fails here rather than passing unrun. This is expected, and says nothing about the change: see https://github.com/runners-io/claude-plugin/blob/main/CONTRIBUTING.md"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Validate the plugin
         run: |
           set -euo pipefail
           home="$(mktemp -d)"

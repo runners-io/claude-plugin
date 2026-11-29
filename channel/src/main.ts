@@ -1,46 +1,53 @@
 /**
  * runners-io-channel: the runners.io CI channel for Claude Code.
  *
- *   runners-io-channel            the stdio MCP channel server Claude Code starts
- *   runners-io-channel status     the GitHub login, repository, branch and pull request it would watch, and every
- *                                 setup check as ready or NOT READY, with one live GitHub call (the doctor skill)
+ *   runners-io-channel                  the stdio MCP channel server Claude Code starts
+ *   runners-io-channel status           what it would watch and every setup check, with one live GitHub call
  *   runners-io-channel version
  *   runners-io-channel telemetry-test   sends one report of a fault made on purpose, and says whether it was sent
- *   (status and telemetry-test take --telemetry-setting <on|off>: the plugin's own setting, as the doctor skill passes it)
+ *   (status and telemetry-test take --telemetry-setting <on|off>, the plugin's own setting)
  *
- * It reads GitHub directly with the user's own `gh` login, so it needs no runners.io account. Two things are sent to
- * runners.io and nothing else: a ping when the plugin is installed or updated, and a report when the plugin's own code
- * fails (hooks/telemetry.mjs: what each holds, and how to turn both off). Bundled to one file (dist/runners-io-channel.mjs) for Node 20
- * or later, so the plugin installs nothing at run time.
+ * It reads GitHub with the user's own `gh` login, so it needs no runners.io account. Only two things go to runners.io:
+ * a ping when the plugin is installed or updated, and a report when the plugin's own code fails (lib/telemetry/).
+ * Bundled to one file (dist/runners-io-channel.mjs) for Node 20 or later, so the plugin installs nothing at run time.
  */
-import { removeRequests, resetRequests, takeRequests } from "./hookrequests.ts";
-import { SharedStore, defaultSharedRoot } from "./shared.ts";
+
+import { liveEventsBlocker } from "../../lib/checks/environment.mjs";
+import { launchChecks } from "../../lib/checks/index.mjs";
+import { errorMessage } from "../../lib/errors.mjs";
+import { findLaunch, pollsIn } from "../../lib/launch.mjs";
+import { firstCallRows, readFirstCall } from "../../lib/readiness/first-call.mjs";
+import { renderTable } from "../../lib/readiness/render.mjs";
+import { mergeRows } from "../../lib/readiness/rows.mjs";
+import { needsTunnel, SETTING_ENV, telemetryLine } from "../../lib/telemetry/policy.mjs";
+import { createTelemetry } from "../../lib/telemetry/sender.mjs";
 import { apiHost, fakeGitHubAllowed, loadConfig } from "./config.ts";
 import { channelRow, liveRow } from "./doctor.ts";
+import { NO_EVENT_LOG, openEventLog } from "./eventlog.ts";
 import { setTelemetry } from "./faults.ts";
 import { FirstCallRecorder } from "./firstcall.ts";
 import { ForkParents, findBranchPull } from "./forks.ts";
 import { inOwnHistory, readGitScope, readPushed } from "./git.ts";
-import { GitHubClient, readGhAuth } from "./github.ts";
+import { readGhAuth } from "./github/auth.ts";
+import { GitHubClient } from "./github/client.ts";
+import { removeRequests, resetRequests, takeRequests } from "./hookrequests.ts";
+import { INSTRUCTIONS } from "./instructions.ts";
 import { log } from "./log.ts";
 import { startMcp } from "./mcp.ts";
 import { runPoller } from "./poller.ts";
 import { githubFetch, proxyNote } from "./proxy.ts";
-import { ScopeStore, defaultScopeRoot, scopeFile } from "./scopes.ts";
+import { defaultScopeRoot, ScopeStore, scopeFile } from "./scopes.ts";
+import { defaultSharedRoot, SharedStore } from "./shared.ts";
 import { Subscriptions } from "./subscriptions.ts";
-import { INSTRUCTIONS } from "./instructions.ts";
-import { TOOL_NAMES, makeTools } from "./tools.ts";
-import { NO_EVENT_LOG, openEventLog } from "./eventlog.ts";
-import { findLaunch, pollsIn } from "../../hooks/launch.mjs";
-import { firstCallRows, launchChecks, liveEventsBlocker, mergeRows, readFirstCall, renderTable } from "../../hooks/readiness.mjs";
-import { SETTING_ENV, createTelemetry, needsTunnel, telemetryLine } from "../../hooks/telemetry.mjs";
+import { makeTools, TOOL_NAMES } from "./tools/index.ts";
 
-export const VERSION = "0.4.2";
+/** The channel's version, as `version` prints it. */
+export const VERSION = "0.5.0";
 
 /**
- * What the channel sends to runners.io (hooks/telemetry.mjs): reports of its own faults, and the install ping where
- * the launch hook cannot send it. Through a company proxy as the GitHub requests go (proxy.ts). With telemetry off, or
- * under the tests, every call on it does nothing.
+ * What the channel sends to runners.io (lib/telemetry/): reports of its own faults, and the install ping where
+ * the launch hook cannot send it. It goes through a company proxy as the GitHub requests do (proxy.ts). With telemetry
+ * off, or under the tests, every call on it does nothing.
  */
 const telemetry = createTelemetry({ component: "channel", version: VERSION, fetch: githubFetch(process.env) });
 setTelemetry(telemetry);
@@ -48,8 +55,8 @@ setTelemetry(telemetry);
 let ending = false;
 
 /**
- * A failure nothing caught ends the process with status 1, as it always has. First it is reported as the channel's own
- * fault, unless it is the machine's or GitHub's (the deny-list), with the send's 2 seconds at most.
+ * A failure nothing caught ends the process with status 1. First it is reported as the channel's own fault, unless it
+ * is the machine's or GitHub's (the deny-list). The send takes 2 seconds at most.
  */
 function fatal(error: unknown, component = "channel"): void {
   if (ending) return;
@@ -58,11 +65,11 @@ function fatal(error: unknown, component = "channel"): void {
 }
 
 process.on("uncaughtException", (error) => {
-  log(`uncaught: ${(error as Error)?.message ?? "an error with no message"}`);
+  log(`uncaught: ${errorMessage(error, "an error with no message")}`);
   fatal(error);
 });
 process.on("unhandledRejection", (error) => {
-  log(`unhandled: ${(error as Error)?.message ?? "a rejection with no message"}`);
+  log(`unhandled: ${errorMessage(error, "a rejection with no message")}`);
   fatal(error);
 });
 
@@ -78,11 +85,16 @@ function firstCallRecorder(projectDir: string): FirstCallRecorder | null {
 function serve(): void {
   const config = loadConfig();
   const firstCall = firstCallRecorder(config.projectDir);
-  // Behind a company proxy (HTTPS_PROXY), GitHub is asked through it; with none set this is Node's own fetch (proxy.ts).
-  const gh = new GitHubClient(config.githubApi, () => readGhAuth(process.env, undefined, config.githubApi), githubFetch(process.env), {
-    shared: new SharedStore(defaultSharedRoot()),
-    observe: (o) => firstCall?.observe(o),
-  });
+  // Behind a company proxy (HTTPS_PROXY), GitHub is asked through it. With none set this is Node's own fetch.
+  const gh = new GitHubClient(
+    config.githubApi,
+    () => readGhAuth(process.env, undefined, config.githubApi),
+    githubFetch(process.env),
+    {
+      shared: new SharedStore(defaultSharedRoot()),
+      observe: (o) => firstCall?.observe(o),
+    },
+  );
   const subs = new Subscriptions();
   // Which repository the clone was forked from: one answer for the poller and the tools (forks.ts).
   const parents = new ForkParents(gh);
@@ -92,11 +104,13 @@ function serve(): void {
   const readScope = () => readGitScope(config.projectDir);
   const stop = new AbortController();
   const eventLog = config.eventLogDir
-    ? openEventLog(config.eventLogDir, { session: `${process.pid}-${Date.now().toString(36)}`, project: config.projectDir })
+    ? openEventLog(config.eventLogDir, {
+        session: `${process.pid}-${Date.now().toString(36)}`,
+        project: config.projectDir,
+      })
     : NO_EVENT_LOG;
-  // Launched without the channel flag, Claude Code drops every event silently (channels-reference), so the
-  // poller would spend the user's rate limit on nothing. The tools still answer; the SessionStart hook tells
-  // the user how to relaunch.
+  // Launched without the channel flag, Claude Code drops every event silently, so the poller would spend the user's
+  // rate limit on nothing. The tools still answer, and the SessionStart hook tells the user how to relaunch.
   const launch = findLaunch(process.ppid).state;
   // The hook's hand-over folder for this Claude process: emptied now and removed at exit, because a pid is reused and a
   // later session must not take an earlier one's requests.
@@ -121,7 +135,12 @@ function serve(): void {
     // A tool that threw instead of answering, or a message that could not be answered: the client has been told; this
     // reports it as the channel's own fault. The tool's name is sent only when it is one of the channel's own.
     onFault: (error, tool) => {
-      const component = tool === null ? "channel:mcp" : (TOOL_NAMES as readonly string[]).includes(tool) ? `tool:${tool}` : "tool:unknown";
+      const component =
+        tool === null
+          ? "channel:mcp"
+          : (TOOL_NAMES as readonly string[]).includes(tool)
+            ? `tool:${tool}`
+            : "tool:unknown";
       void telemetry.report(error, { component });
     },
     onReady: () => {
@@ -145,8 +164,8 @@ function serve(): void {
         // The PostToolUse hook's hand-over; this process's parent is the Claude process the hook finds.
         takeHookRequests: () => takeRequests(defaultSharedRoot(), process.ppid),
       }).catch((error) => {
-        log(`the poller stopped: ${(error as Error).message}`);
-        eventLog.write("stop", { reason: "poller_error", error: (error as Error).message });
+        log(`the poller stopped: ${errorMessage(error)}`);
+        eventLog.write("stop", { reason: "poller_error", error: errorMessage(error) });
         fatal(error, "channel:poller");
       });
     },
@@ -178,7 +197,9 @@ async function status(): Promise<void> {
         ? "the GitHub CLI (gh) is not installed"
         : "gh is not signed in to github.com";
   const firstCall = firstCallRecorder(config.projectDir);
-  const client = new GitHubClient(config.githubApi, async () => auth, githubFetch(process.env), { observe: (o) => firstCall?.observe(o) });
+  const client = new GitHubClient(config.githubApi, async () => auth, githubFetch(process.env), {
+    observe: (o) => firstCall?.observe(o),
+  });
   const checks = { env: process.env, projectDir: config.projectDir };
   const launch = findLaunch(process.ppid).state;
   const local = await launchChecks({ ...checks, launchState: launch });
@@ -189,11 +210,25 @@ async function status(): Promise<void> {
   let pr = "none";
   // Found as the automatic watch finds it: in a fork, on the repository it was forked from first (forks.ts).
   if (auth.kind === "ok" && scope.repo && scope.branch) {
-    const found = await findBranchPull(client, { repo: scope.repo, branch: scope.branch, upstream: scope.upstream }, parents);
-    const where = found.kind === "ok" && found.value && found.value.repo.toLowerCase() !== scope.repo.toLowerCase() ? ` on ${found.value.repo} (this clone is a fork of it)` : "";
-    pr = found.kind === "ok" ? (found.value === null ? "no open pull request" : `#${found.value.pr}${where}`) : `could not ask GitHub (${found.kind})`;
+    const found = await findBranchPull(
+      client,
+      { repo: scope.repo, branch: scope.branch, upstream: scope.upstream },
+      parents,
+    );
+    const where =
+      found.kind === "ok" && found.value && found.value.repo.toLowerCase() !== scope.repo.toLowerCase()
+        ? ` on ${found.value.repo} (this clone is a fork of it)`
+        : "";
+    pr =
+      found.kind === "ok"
+        ? found.value === null
+          ? "no open pull request"
+          : `#${found.value.pr}${where}`
+        : `could not ask GitHub (${found.kind})`;
   }
-  const rows = mergeRows(local, live, firstCallRows(readFirstCall(process.env), checks), [channelRow(launch, liveEventsBlocker(process.env)?.provider ?? null)]);
+  const rows = mergeRows(local, live, firstCallRows(readFirstCall(process.env), checks), [
+    channelRow(launch, liveEventsBlocker(process.env)?.provider ?? null),
+  ]);
   process.stdout.write(
     `runners-io-channel ${VERSION}\n${login}\nrepository: ${scope.repo ?? "none"}, branch: ${scope.branch ?? "none"}, pull request: ${pr}\n` +
       `automatic subscription: ${config.autoSubscribe}, every ${config.pollSeconds} s; event log: ${config.eventLogDir ?? "off"}\n` +
@@ -203,10 +238,9 @@ async function status(): Promise<void> {
 }
 
 /**
- * `--telemetry-setting <on|off>`, taken out of a command's arguments: the plugin's own telemetry setting, as the doctor
- * skill passes it. A command Claude runs for a skill gets none of the plugin's settings in its environment, so without
- * this `status` would say telemetry is on in a session whose hooks and channel have it off. The skill's reference
- * arrives unreplaced when nobody saved the setting: that, and any other word, changes nothing.
+ * Takes `--telemetry-setting <on|off>` out of a command's arguments and applies it. A command Claude runs for a skill
+ * gets none of the plugin's settings in its environment, so the doctor skill passes the setting this way. Any word
+ * other than on or off, such as the skill's unreplaced reference, changes nothing.
  */
 export function takeTelemetrySetting(argv: string[], env: Record<string, string | undefined> = process.env): string[] {
   const at = argv.indexOf("--telemetry-setting");
@@ -244,6 +278,6 @@ async function main(args: string[]): Promise<void> {
 }
 
 main(process.argv.slice(2)).catch((error) => {
-  log((error as Error).message);
+  log(errorMessage(error));
   fatal(error);
 });

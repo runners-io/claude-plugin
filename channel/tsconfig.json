@@ -9,7 +9,39 @@
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": false
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "../lib/checks/environment.mjs",
+    "../lib/checks/facts.mjs",
+    "../lib/checks/folders.mjs",
+    "../lib/checks/index.mjs",
+    "../lib/checks/login.mjs",
+    "../lib/checks/programs.mjs",
+    "../lib/checks/repository.mjs",
+    "../lib/conclusions.mjs",
+    "../lib/errors.mjs",
+    "../lib/github-names.mjs",
+    "../lib/internal-codes.mjs",
+    "../lib/json.mjs",
+    "../lib/paths.mjs",
+    "../lib/private-fs.mjs",
+    "../lib/readiness/first-call.mjs",
+    "../lib/readiness/gh-hosts.mjs",
+    "../lib/readiness/host.mjs",
+    "../lib/readiness/render.mjs",
+    "../lib/readiness/rows.mjs",
+    "../lib/readiness/setup.mjs",
+    "../lib/readiness/setup-state.mjs",
+    "../lib/readiness/store.mjs",
+    "../lib/run.mjs",
+    "../lib/telemetry/policy.mjs",
+    "../lib/telemetry/report.mjs",
+    "../lib/telemetry/scrub.mjs",
+    "../lib/telemetry/sender.mjs"
+  ]
 }

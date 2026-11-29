@@ -1,0 +1,264 @@
+[
+  {
+    "name": "subscribe",
+    "title": "Watch a pull request's CI",
+    "description": "Push this pull request's CI results and merge-conflict changes into the session as they happen. Call it after you open a pull request, or when the user asks you to watch one. Answers the PR's current state; after that only changes are pushed. events limits what is pushed (default: all of ci.workflow_started, ci.workflow_succeeded, ci.workflow_failed, ci.workflow_cancelled, ci.approval_waiting, ci.run_all_done, ci.job_failed, ci.job_stuck_queued, pr.conflict, pr.conflict_resolved, pr.merged, pr.closed, pr.head_moved, pr.labels_changed, pr.ready_for_review, pr.converted_to_draft, pr.body_edited, ci.flaky, base.red, base.green, pr.approved, pr.changes_requested, pr.review_thread_added, pr.review_thread_resolved, pr.ready_to_merge). Only pull requests the signed-in GitHub login opened are watched without being named: for somebody else's, pass repo and pr, and only if the user asks, since its events carry that person's text into the session. Each watch reads GitHub on the user's own GitHub login and its hourly limit, shared with gh: about 24 GitHub requests an hour while the pull request is quiet, more while its CI runs, and about 60 GraphQL points an hour for the review kinds (a watch whose events name no review kind costs no review reads). A session watches at most 20 pull requests.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name on GitHub. Default: this session's repository (its origin remote)."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number. Default: the open pull request for the current branch; with no repo named, in a fork that is the one on the repository it was forked from, when there is one. subscribe takes that default only for a pull request the signed-in GitHub login opened: somebody else's must be named."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ci.workflow_started",
+              "ci.workflow_succeeded",
+              "ci.workflow_failed",
+              "ci.workflow_cancelled",
+              "ci.approval_waiting",
+              "ci.run_all_done",
+              "ci.job_failed",
+              "ci.job_stuck_queued",
+              "pr.conflict",
+              "pr.conflict_resolved",
+              "pr.merged",
+              "pr.closed",
+              "pr.head_moved",
+              "pr.labels_changed",
+              "pr.ready_for_review",
+              "pr.converted_to_draft",
+              "pr.body_edited",
+              "ci.flaky",
+              "base.red",
+              "base.green",
+              "pr.approved",
+              "pr.changes_requested",
+              "pr.review_thread_added",
+              "pr.review_thread_resolved",
+              "pr.ready_to_merge"
+            ]
+          },
+          "description": "Kinds to push. Omit for all."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Watch a pull request's CI",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "unsubscribe",
+    "title": "Stop watching CI",
+    "description": "Stop pushing one pull request's CI results: pr, or with no arguments the current branch's pull request, as subscribe takes it. whole_repo: true stops every pull request of a repository (repo, default this session's), and all: true stops everything.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name on GitHub. Default: this session's repository (its origin remote)."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number. Default: the open pull request for the current branch; with no repo named, in a fork that is the one on the repository it was forked from, when there is one. subscribe takes that default only for a pull request the signed-in GitHub login opened: somebody else's must be named."
+        },
+        "whole_repo": {
+          "type": "boolean",
+          "description": "Stop watching every pull request of the repository (repo, default this session's), not just one."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Stop watching everything."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Stop watching CI",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "list_subscriptions",
+    "title": "List watched pull requests",
+    "description": "The pull requests this session is watching, which events each pushes, and this session's mutes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List watched pull requests",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "ci_status",
+    "title": "Read a pull request's CI now",
+    "description": "The pull request's current CI and merge-conflict state, read from GitHub now. Does not subscribe.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name on GitHub. Default: this session's repository (its origin remote)."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number. Default: the open pull request for the current branch; with no repo named, in a fork that is the one on the repository it was forked from, when there is one. subscribe takes that default only for a pull request the signed-in GitHub login opened: somebody else's must be named."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a pull request's CI now",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "mute",
+    "title": "Stop hearing some events",
+    "description": "In this session only, stop pushing events that match: a pull request (repo and pr), some kinds on every pull request (kinds), kinds on one pull request (repo, pr and kinds), or one workflow by its name (workflow). Other sessions are not affected. A pull request muted on its own is never watched automatically. At most 50; they end with the session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name on GitHub, with pr. Default with pr: this session's repository."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ci.workflow_started",
+              "ci.workflow_succeeded",
+              "ci.workflow_failed",
+              "ci.workflow_cancelled",
+              "ci.approval_waiting",
+              "ci.run_all_done",
+              "ci.job_failed",
+              "ci.job_stuck_queued",
+              "pr.conflict",
+              "pr.conflict_resolved",
+              "pr.merged",
+              "pr.closed",
+              "pr.head_moved",
+              "pr.labels_changed",
+              "pr.ready_for_review",
+              "pr.converted_to_draft",
+              "pr.body_edited",
+              "ci.flaky",
+              "base.red",
+              "base.green",
+              "pr.approved",
+              "pr.changes_requested",
+              "pr.review_thread_added",
+              "pr.review_thread_resolved",
+              "pr.ready_to_merge"
+            ]
+          },
+          "description": "Event kinds to mute."
+        },
+        "workflow": {
+          "type": "string",
+          "description": "A workflow's name, exactly as the events give it."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Stop hearing some events",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "unmute",
+    "title": "Hear muted events again",
+    "description": "Remove one mute (the same fields it was made with), or every mute (all: true).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "owner/name on GitHub, with pr. Default with pr: this session's repository."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ci.workflow_started",
+              "ci.workflow_succeeded",
+              "ci.workflow_failed",
+              "ci.workflow_cancelled",
+              "ci.approval_waiting",
+              "ci.run_all_done",
+              "ci.job_failed",
+              "ci.job_stuck_queued",
+              "pr.conflict",
+              "pr.conflict_resolved",
+              "pr.merged",
+              "pr.closed",
+              "pr.head_moved",
+              "pr.labels_changed",
+              "pr.ready_for_review",
+              "pr.converted_to_draft",
+              "pr.body_edited",
+              "ci.flaky",
+              "base.red",
+              "base.green",
+              "pr.approved",
+              "pr.changes_requested",
+              "pr.review_thread_added",
+              "pr.review_thread_resolved",
+              "pr.ready_to_merge"
+            ]
+          },
+          "description": "Event kinds to mute."
+        },
+        "workflow": {
+          "type": "string",
+          "description": "A workflow's name, exactly as the events give it."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Remove every mute."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Hear muted events again",
+      "readOnlyHint": true,
+      "openWorldHint": true
+    }
+  }
+]

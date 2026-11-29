@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// claude-gh: a separate command that starts Claude Code with the runners.io CI channel on. The setup-github skill offers it; this script writes it, so the edit is the same every time.
+// claude-gh: a separate command that starts Claude Code with the runners.io CI channel on. The setup-github skill
+// offers it, and this script writes it, so the edit is the same every time.
 //
 //   node claude-gh.mjs show     the shell, the rc file and the exact lines; changes nothing
 //   node claude-gh.mjs add      writes the lines between the markers (again: replaces them in place)
@@ -11,19 +12,40 @@
 // names claude by its absolute path when it can find it, so it does not depend on what is on PATH later.
 // Dependency-free plain JavaScript, Node 20.
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { channelFlags, shellWord } from "../../hooks/launch.mjs";
-import { findProgram } from "../../hooks/programs.mjs";
+import { channelFlags, shellWord } from "../../lib/launch.mjs";
+import { cacheRoot as defaultCacheRoot, stateRoot } from "../../lib/paths.mjs";
+import { isOwnFolder, writeFileAtomic } from "../../lib/private-fs.mjs";
+import { findProgram } from "../../lib/programs.mjs";
 
+/** The first line of the block this script writes in an rc file. */
 export const BEGIN = "# >>> runners.io claude channel >>>";
+/** The last line of that block. */
 export const END = "# <<< runners.io claude channel <<<";
 const SHELLS = ["zsh", "bash", "fish"];
-// Only a block carrying this line is ours to replace or remove: someone may write their own claude-gh between
-// the same markers (a hand-made alias, say), and an add or an undo must not destroy it.
+/** How long one login shell may take to say whether it defines claude-gh. */
+const SHELL_TIMEOUT_MS = 4000;
+/** The largest remembered answer that is read. */
+const MAX_SEEN_BYTES = 4096;
+/**
+ * Only a block carrying this line is replaced or removed. Someone may write their own claude-gh between the same
+ * markers, and an add or an undo must not destroy it.
+ */
 export const SIGNATURE = "# written by the runners.io plugin's setup-github skill (claude-gh.mjs)";
 
 /** The lines for one shell. `claude` is its absolute path, or null to use `command claude`. */
@@ -39,7 +61,11 @@ export function blockFor(shell, pluginRoot, claude) {
   ];
   const body =
     shell === "fish"
-      ? ["function claude-gh --description 'Claude Code with the runners.io CI channel on'", `    ${words} $argv`, "end"]
+      ? [
+          "function claude-gh --description 'Claude Code with the runners.io CI channel on'",
+          `    ${words} $argv`,
+          "end",
+        ]
       : [`claude-gh() { ${words} "$@"; }`];
   return `${[BEGIN, ...about, ...body, END].join("\n")}\n`;
 }
@@ -57,10 +83,10 @@ function span(text) {
   return { start, stop };
 }
 
-/** The file's text with the block in it: replaced in place when present, else appended. */
 /** A claude-gh the user defined themselves, in any of the three shells. */
 const DEFINES = /^\s*(alias\s+claude-gh\b|claude-gh\s*\(\)|function\s+claude-gh\b)/m;
 
+/** The file's text with the block in it: replaced in place when present, else appended. */
 export function addBlock(text, block) {
   const at = span(text);
   const outside = at ? text.slice(0, at.start) + text.slice(at.stop) : text;
@@ -87,12 +113,15 @@ export function removeBlock(text) {
  * absolute ZDOTDIR or XDG_CONFIG_HOME) is refused, where join() would quietly name a file in the current folder.
  */
 export function rcFor(shell, env = process.env) {
-  if (!SHELLS.includes(shell)) throw new Error(`claude-gh can be set up for zsh, bash or fish, not ${shell}: add it to your shell by hand`);
+  if (!SHELLS.includes(shell))
+    throw new Error(`claude-gh can be set up for zsh, bash or fish, not ${shell}: add it to your shell by hand`);
   const home = env.HOME ?? "";
   const base = (dir) => {
     if (dir && isAbsolute(dir)) return dir;
     if (isAbsolute(home)) return null;
-    throw new Error(`HOME is ${home ? `not an absolute path (${home})` : "empty"}, so there is no rc file to write: pass --rc <file>`);
+    throw new Error(
+      `HOME is ${home ? `not an absolute path (${home})` : "empty"}, so there is no rc file to write: pass --rc <file>`,
+    );
   };
   if (shell === "zsh") return join(base(env.ZDOTDIR) ?? home, ".zshrc");
   if (shell === "bash") return join(base("") ?? home, ".bashrc");
@@ -100,9 +129,8 @@ export function rcFor(shell, env = process.env) {
 }
 
 /**
- * Replaces an rc file in one step: the new text goes to a temporary file beside the real one, which is renamed over
- * it, so a crash or a full disk never leaves a half-written rc file. A symlink (dotfiles kept in a repository) is
- * followed and stays a symlink; the file keeps its mode.
+ * Replaces an rc file in one step, through a temporary file renamed over it, so a crash or a full disk never leaves
+ * it half written. A symlink is followed and stays a symlink, and the file keeps its mode.
  */
 export function writeRc(file, text) {
   const target = existsSync(file) ? realpathSync(file) : file;
@@ -137,15 +165,15 @@ function readListedShells() {
 }
 
 /**
- * Whether the user has a `claude-gh`, asked of their own shell the way their terminal starts it: `$SHELL -lic`, so
- * an alias or function counts wherever it is defined (the rc file, .zprofile or .bash_profile, a file they source).
- * bash is asked a second time without -l, because a login bash does not read .bashrc unless told to.
- *
- * true or false only when the shell answered; null, so no offer, on Windows, for a shell other than zsh, bash or
- * fish (the setup skill cannot write for it), and when the shell failed, hung (4 s) or could not start. The
- * command and its arguments are fixed: nothing from the environment but the shell's own path goes into them.
+ * Whether the user has a `claude-gh`, asked of their own shell as their terminal starts it (`$SHELL -lic`). bash is
+ * asked again without -l, because a login bash does not read .bashrc. null means no answer, so no offer: Windows,
+ * an unsupported shell, or a shell that failed or hung. Nothing from the environment but the shell's own path goes
+ * into the command.
  */
-export async function claudeGhPresent(env = process.env, { platform = process.platform, run = runShell, timeoutMs = 4000, shells } = {}) {
+export async function claudeGhPresent(
+  env = process.env,
+  { platform = process.platform, run = runShell, timeoutMs = SHELL_TIMEOUT_MS, shells } = {},
+) {
   if (platform === "win32") return null;
   const shellPath = env.SHELL ?? "";
   const shell = basename(shellPath);
@@ -154,7 +182,13 @@ export async function claudeGhPresent(env = process.env, { platform = process.pl
   if (!(shells ?? readListedShells()).has(shellPath)) return null;
   if (findProgram("claude-gh", env, platform)) return true;
   const ask = shell === "fish" ? "type -q claude-gh" : "command -v claude-gh >/dev/null 2>&1";
-  const tries = shell === "bash" ? [["-lic", ask], ["-ic", ask]] : [["-lic", ask]];
+  const tries =
+    shell === "bash"
+      ? [
+          ["-lic", ask],
+          ["-ic", ask],
+        ]
+      : [["-lic", ask]];
   let answered = false;
   for (const args of tries) {
     const status = await run(shellPath, args, env, timeoutMs);
@@ -165,27 +199,17 @@ export async function claudeGhPresent(env = process.env, { platform = process.pl
   return answered ? false : null;
 }
 
-/** After the user says no, the offer is not made again for this long; then once more. */
+/** After the user says no, the offer is not made again for this long (ms), then once more. */
 export const DECLINE_FOR_MS = 7 * 24 * 60 * 60_000;
-
-/**
- * The plugin's state folder: $XDG_STATE_HOME/runners-io, else ~/.local/state/runners-io. Kept apart from the cache,
- * which is deleted freely. null when neither gives an absolute path: a no is then not remembered, never written
- * into the current folder.
- */
-export function stateRootFor(env = process.env) {
-  if (env.XDG_STATE_HOME && isAbsolute(env.XDG_STATE_HOME)) return join(env.XDG_STATE_HOME, "runners-io");
-  return env.HOME && isAbsolute(env.HOME) ? join(env.HOME, ".local", "state", "runners-io") : null;
-}
 
 const DECLINED = "claude-gh-declined.json";
 
 /** Whether the user said no less than DECLINE_FOR_MS ago: only from a real file, in a real folder of this user's. */
 function declined(env, now) {
-  const root = stateRootFor(env);
+  const root = stateRoot(env, { systemHome: false });
   if (!root) return false;
   try {
-    if (!ownFolder(root)) return false;
+    if (!isOwnFolder(root)) return false;
     const st = lstatSync(join(root, DECLINED));
     if (!st.isFile() || (process.getuid !== undefined && st.uid !== process.getuid())) return false;
     const { at } = JSON.parse(readFileSync(join(root, DECLINED), "utf8"));
@@ -200,39 +224,29 @@ function declined(env, now) {
  * user's folder. false when it could not be written, so the offer simply comes again.
  */
 export function recordDecline(env = process.env, now = Date.now()) {
-  const root = stateRootFor(env);
+  const root = stateRoot(env, { systemHome: false });
   if (!root) return false;
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    if (!ownFolder(root)) return false;
-    const file = join(root, DECLINED);
-    try {
-      if (lstatSync(file).isSymbolicLink()) rmSync(file);
-    } catch {}
-    const tmp = join(root, `.${DECLINED}.${process.pid}`);
-    writeFileSync(tmp, JSON.stringify({ at: now }), { mode: 0o600 });
-    renameSync(tmp, file);
+    if (!isOwnFolder(root)) return false;
+    writeFileAtomic(join(root, DECLINED), JSON.stringify({ at: now }));
     return true;
   } catch {
     return false;
   }
 }
 
-/** The shell's answer, found or missing, is believed this long before the shell is asked again. */
+/** The shell's answer, found or missing, is believed this long (ms) before the shell is asked again. */
 const REMEMBER_FOR_MS = 24 * 60 * 60_000;
 const SEEN = "claude-gh.json";
-
-/** The plugin's cache folder, the same one the channel shares its GitHub reads in. */
-export function cacheRootFor(env = process.env) {
-  return join(env.XDG_CACHE_HOME || join(env.HOME || homedir(), ".cache"), "runners-io");
-}
 
 /** The remembered answer, or null: only from a plain file of this user's, in a plain folder of this user's. */
 function readSeen(cacheRoot) {
   try {
-    if (!ownFolder(cacheRoot)) return null;
+    if (!isOwnFolder(cacheRoot)) return null;
     const st = lstatSync(join(cacheRoot, SEEN));
-    if (!st.isFile() || st.size > 4096 || (process.getuid !== undefined && st.uid !== process.getuid())) return null;
+    if (!st.isFile() || st.size > MAX_SEEN_BYTES || (process.getuid !== undefined && st.uid !== process.getuid()))
+      return null;
     const seen = JSON.parse(readFileSync(join(cacheRoot, SEEN), "utf8"));
     return seen && typeof seen === "object" && !Array.isArray(seen) ? seen : null;
   } catch {
@@ -242,16 +256,12 @@ function readSeen(cacheRoot) {
 
 /** Remembers an answer: a 0600 file in a 0700 folder of this user's, replaced in one step, never through a symlink. */
 function writeSeen(cacheRoot, value) {
-  const tmp = join(cacheRoot, `.${SEEN}.${process.pid}`);
   try {
     mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
-    if (!ownFolder(cacheRoot)) return false;
-    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-    // A rename replaces whatever has the name, a symlink included, and never writes to what a symlink points at.
-    renameSync(tmp, join(cacheRoot, SEEN));
+    if (!isOwnFolder(cacheRoot)) return false;
+    writeFileAtomic(join(cacheRoot, SEEN), JSON.stringify(value));
     return true;
   } catch {
-    rmSync(tmp, { force: true });
     return false;
   }
 }
@@ -260,10 +270,12 @@ function writeSeen(cacheRoot, value) {
  * Forgets the remembered answer, so the next launch asks the shell. `add` and `remove` call it: the user has just
  * changed whether there is a claude-gh, and an answer from before would be wrong for the rest of its day.
  */
-export function forgetClaudeGh(env = process.env, cacheRoot = cacheRootFor(env)) {
+export function forgetClaudeGh(env = process.env, cacheRoot = defaultCacheRoot(env)) {
   try {
-    if (ownFolder(cacheRoot)) rmSync(join(cacheRoot, SEEN), { force: true });
-  } catch {}
+    if (isOwnFolder(cacheRoot)) rmSync(join(cacheRoot, SEEN), { force: true });
+  } catch {
+    // Best effort: there may be nothing to remove.
+  }
 }
 
 /**
@@ -281,23 +293,28 @@ function rcStamp(shellPath, env) {
 }
 
 /**
- * claudeGhPresent's answer for the SessionStart offer, or null (no offer) when the user has turned it off.
- *
- * Asking the shell runs the user's startup files (`$SHELL -lic`), which can be slow or start things, so it is not
- * done at every launch: the shell's answer, FOUND or MISSING, is remembered for a day (per shell, in the cache
- * folder: 0700, a 0600 file, never through a symlink or another user's folder) and the shell is not started again
- * until then. A remembered MISSING still makes the offer; it is dropped at once when it may be out of date: the
- * setup-github skill added or removed claude-gh (forgetClaudeGh), the shell's rc file changed, or a claude-gh is on
- * PATH. No answer (the shell failed or hung) is not remembered. After the user says no (recordDecline), there is no
- * offer and no shell is started for DECLINE_FOR_MS; then it is offered once again.
+ * claudeGhPresent's answer for the SessionStart offer, or null (no offer) when the user turned it off or said no.
+ * Asking the shell runs the user's startup files, which can be slow, so an answer is remembered for a day per shell.
+ * A remembered "missing" is dropped at once when the rc file changed or a claude-gh is on PATH. No answer is not
+ * remembered.
  */
-export async function claudeGhForOffer(env = process.env, present = claudeGhPresent, { now = Date.now(), cacheRoot = cacheRootFor(env) } = {}) {
+export async function claudeGhForOffer(
+  env = process.env,
+  present = claudeGhPresent,
+  { now = Date.now(), cacheRoot = defaultCacheRoot(env) } = {},
+) {
   if (env.RUNNERS_IO_NO_CLAUDE_GH_OFFER === "1") return null;
   if (declined(env, now)) return null;
   const shell = env.SHELL ?? "";
   const seen = readSeen(cacheRoot);
-  if (seen && seen.shell === shell && typeof seen.at === "number" && now - seen.at >= 0 && now - seen.at < REMEMBER_FOR_MS) {
-    // A file from before `found` was written holds a claude-gh that was found: only that was remembered then.
+  if (
+    seen &&
+    seen.shell === shell &&
+    typeof seen.at === "number" &&
+    now - seen.at >= 0 &&
+    now - seen.at < REMEMBER_FOR_MS
+  ) {
+    // A remembered answer with no `found` field means found.
     if (seen.found !== false) return true;
     if (seen.rc === rcStamp(shell, env) && !findProgram("claude-gh", env)) return false;
   }
@@ -307,20 +324,10 @@ export async function claudeGhForOffer(env = process.env, present = claudeGhPres
   return answer;
 }
 
-/** A real folder (not a symlink) owned by this user. */
-function ownFolder(dir) {
-  const st = lstatSync(dir);
-  return st.isDirectory() && !st.isSymbolicLink() && (process.getuid === undefined || st.uid === process.getuid());
-}
-
 /**
- * The shell's exit status, or null when it timed out, was killed or could not start.
- *
- * The shell runs the user's startup files, which may start things in the background (`sleep 60 &`, a watcher).
- * It is started in a process group of its own, and the whole group is killed when the shell exits or the limit
- * passes, so nothing it started IN THAT GROUP outlives the check. A program that left the group (a daemon that put
- * itself in a new session or group: ssh-agent, a tmux server) is not reached and is left alone, as it would be after
- * any terminal closed.
+ * The shell's exit status, or null when it timed out, was killed or could not start. The shell's startup files may
+ * start things in the background, so it runs in a process group of its own, which is killed when the shell exits or
+ * the limit passes. A program that left the group (ssh-agent, a tmux server) is left alone.
  */
 function runShell(file, args, env, timeoutMs) {
   return new Promise((resolve) => {
@@ -334,7 +341,9 @@ function runShell(file, args, env, timeoutMs) {
     const killGroup = () => {
       try {
         if (child.pid) process.kill(-child.pid, "SIGKILL");
-      } catch {}
+      } catch {
+        // The process group is already gone.
+      }
     };
     let settled = false;
     const finish = (status) => {
@@ -365,11 +374,15 @@ function main(argv) {
   if (command === "decline") {
     const now = Date.now();
     if (!recordDecline(process.env, now)) {
-      process.stderr.write("could not record the no (no absolute HOME, or the state folder is not a plain folder of yours); the offer will come again\n");
+      process.stderr.write(
+        "could not record the no (no absolute HOME, or the state folder is not a plain folder of yours); the offer will come again\n",
+      );
       return 3;
     }
     const until = new Date(now + DECLINE_FOR_MS).toISOString().slice(0, 10);
-    process.stdout.write(`noted: runners.io will not offer claude-gh again for 7 days (until ${until}). To set it up sooner: /runners-io:setup-github\n`);
+    process.stdout.write(
+      `noted: runners.io will not offer claude-gh again for 7 days (until ${until}). To set it up sooner: /runners-io:setup-github\n`,
+    );
     return 0;
   }
   if (!["show", "add", "remove"].includes(command)) {
@@ -378,7 +391,9 @@ function main(argv) {
   }
   const shell = arg(argv, "--shell") ?? (process.env.SHELL ?? "").split("/").at(-1);
   if (!SHELLS.includes(shell)) {
-    process.stderr.write(`claude-gh can be set up for zsh, bash or fish; this shell is ${shell || "unknown"}: pass --shell, or add it by hand\n`);
+    process.stderr.write(
+      `claude-gh can be set up for zsh, bash or fish; this shell is ${shell || "unknown"}: pass --shell, or add it by hand\n`,
+    );
     return 3;
   }
   const rc = resolve(arg(argv, "--rc") ?? rcFor(shell));
@@ -391,7 +406,12 @@ function main(argv) {
     let plan;
     try {
       const next = addBlock(text, block);
-      plan = next === text ? "already has these lines; add would change nothing" : text.includes(BEGIN) ? "add would replace its runners.io block with" : "add would append";
+      plan =
+        next === text
+          ? "already has these lines; add would change nothing"
+          : text.includes(BEGIN)
+            ? "add would replace its runners.io block with"
+            : "add would append";
     } catch (error) {
       plan = `add would refuse: ${error.message}. The lines it would have written`;
     }
@@ -400,17 +420,22 @@ function main(argv) {
     process.stdout.write(`check afterwards with: ${check}\n`);
     return 0;
   }
-  // Whatever comes of it, the user has asked for claude-gh to be set up or taken out: the answer the launch offer
-  // remembered is forgotten, so the next launch asks the shell and sees what is there now.
+  // The user is changing whether there is a claude-gh, so the remembered answer is forgotten and the next launch asks
+  // the shell.
   forgetClaudeGh(process.env);
   try {
     const next = command === "add" ? addBlock(text, block) : removeBlock(text);
     if (next === text) {
-      process.stdout.write(command === "add" ? `${rc} already has these lines: nothing changed\n` : `${rc} has no runners.io block: nothing changed\n`);
+      process.stdout.write(
+        command === "add"
+          ? `${rc} already has these lines: nothing changed\n`
+          : `${rc} has no runners.io block: nothing changed\n`,
+      );
       return 0;
     }
     mkdirSync(dirname(rc), { recursive: true });
-    if (command === "add" && existsSync(rc) && !existsSync(`${rc}.before-runners-io`)) copyFileSync(rc, `${rc}.before-runners-io`);
+    if (command === "add" && existsSync(rc) && !existsSync(`${rc}.before-runners-io`))
+      copyFileSync(rc, `${rc}.before-runners-io`);
     writeRc(rc, next);
   } catch (error) {
     process.stderr.write(`${error.message}\n`);

@@ -1,0 +1,2 @@
+* text=auto eol=lf
+channel/dist/** linguist-generated=true -diff

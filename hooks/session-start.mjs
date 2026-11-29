@@ -1,38 +1,27 @@
 #!/usr/bin/env node
-// SessionStart hook, at every launch:
-//   - when the machine is missing something the plugin needs (the GitHub CLI, its login, git, a writable data
-//     folder, ...), tell the user in one line and give Claude the fix to offer, asking first (readiness.mjs: the
-//     setup checks). A machine that is ready adds nothing. RUNNERS_IO_NO_SETUP_CHECKS=1 turns the offers off;
-//   - when this session was launched without the runners-io channel flag, tell the user how to relaunch it with
-//     live CI events on;
-//   - once after an install, and once more when the plugin's version changes, tell runners.io that this version is
-//     installed (telemetry.mjs: the install ping, what it holds and how it is turned off). Sent while the checks
-//     run, with a 2-second limit, and never again whether or not it arrived;
-//   - when the user has no `claude-gh` command, have Claude offer to set it up. A no is recorded (claude-gh.mjs
-//     decline) and the offer is not made again for 7 days, then once more. RUNNERS_IO_NO_CLAUDE_GH_OFFER=1 turns
-//     the offer off for good.
+// SessionStart hook. At every launch with a person at it:
+//   - when the machine is missing something the plugin needs, tells the user in one line and gives Claude the fix to
+//     offer (lib/readiness/setup.mjs). RUNNERS_IO_NO_SETUP_CHECKS=1 turns the offers off;
+//   - when the session was started without the runners-io channel flag, tells the user how to relaunch with live CI
+//     events on. Claude Code drops a channel's events silently in a session that did not opt in;
+//   - once per installed version, sends the install ping (lib/telemetry/), with a 2-second limit;
+//   - when the user has no `claude-gh` command, has Claude offer to set it up. A no is remembered for 7 days, and
+//     RUNNERS_IO_NO_CLAUDE_GH_OFFER=1 turns the offer off.
 //
-// Claude Code drops a channel's events silently in a session that did not opt in (channels-reference), so without
-// this a user who typed plain `claude` sees nothing and concludes the plugin is broken; and the channel's own word
-// that gh is missing or signed out is one of those dropped events, which is why the setup checks are made here. The
-// signal for the channel is the claude process's own flags (hooks/launch.mjs). The hook is silent in `claude -p`
-// (which ignores the flag anyway: scripts and other headless runs get no noise), and after /clear or /compact, which
-// are not launches: no check is even run then. Where the flags cannot be read (no `ps`), the channel line is
-// conditional, never a claim. And where Claude Code cannot deliver channel events at all (on Amazon Bedrock, Google
-// Cloud or Microsoft Foundry), the relaunch line and the claude-gh offer are left out: the setup checks say why.
-//
-// Every path exits 0 and prints JSON or nothing. Dependency-free plain JavaScript, Node 20. It is run through
-// hooks/node.sh, which says so when there is no Node.js to run it.
+// Silent in `claude -p` and after /clear or /compact, which are not launches. Every path exits 0 and prints JSON or
+// nothing. Dependency-free plain JavaScript, Node 20, run through hooks/node.sh.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-
+import { liveEventsBlocker } from "../lib/checks/environment.mjs";
+import { channelFlags, findLaunch, relaunchSentence, SESSION_ID, shellWord } from "../lib/launch.mjs";
+import { setupFor } from "../lib/readiness/setup.mjs";
+import { needsTunnel } from "../lib/telemetry/policy.mjs";
+import { runHook } from "../lib/telemetry/sender.mjs";
 import { claudeGhForOffer } from "../skills/setup-github/claude-gh.mjs";
-import { SESSION_ID, channelFlags, findLaunch, relaunchSentence, shellWord } from "./launch.mjs";
-import { liveEventsBlocker, setupFor } from "./readiness.mjs";
-import { needsTunnel, runHook } from "./telemetry.mjs";
 
 const LAUNCHES = new Set(["startup", "resume", "fork"]);
 
+/** The question Claude asks the user, word for word, when it offers claude-gh. */
 export const OFFER_QUESTION =
   "Set up `claude-gh` so live CI events are on whenever you start Claude Code with it? It starts Claude Code with " +
   "its development flag for channels, which shows a confirmation screen at every launch; `claude` itself is unchanged.";
@@ -45,14 +34,16 @@ export function isLaunch(input, launch) {
 }
 
 /**
- * The hook's output, or null. `launch` is findLaunch()'s answer; `pluginRoot` is CLAUDE_PLUGIN_ROOT;
- * `claudeGh` is claudeGhForOffer()'s answer (null: cannot tell, or turned off, so no offer); `setup` is the setup
- * checks' answer (readiness.mjs setupFor: a line for the user and the context for Claude, or null on a ready machine).
- * A setup problem comes first: it is why nothing else would work. `liveEventsUnavailable`: Claude Code cannot deliver
- * channel events here whatever flag it is started with (readiness.mjs liveEventsBlocker), so neither the relaunch line
- * nor the claude-gh offer is made: both would send the user after something that cannot work. The setup checks say so.
+ * The hook's output, or null. `claudeGh` false means the user has no claude-gh, and null means no offer. A setup
+ * problem comes first. With `liveEventsUnavailable` neither the relaunch line nor the offer is made, because Claude
+ * Code cannot deliver channel events there whatever flag it is started with.
  */
-export function noticeFor(input, launch, pluginRoot, { claudeGh = null, setup = null, liveEventsUnavailable = false } = {}) {
+export function noticeFor(
+  input,
+  launch,
+  pluginRoot,
+  { claudeGh = null, setup = null, liveEventsUnavailable = false } = {},
+) {
   if (!isLaunch(input, launch)) return null;
   if (liveEventsUnavailable) {
     if (!setup) return null;
@@ -90,7 +81,12 @@ export function noticeFor(input, launch, pluginRoot, { claudeGh = null, setup = 
         "do not ask again in this session and do not mention it again."
       : null;
   if (!line && !offer && !setup) return null;
-  const context = [setup?.context, line && `${line} The user has been shown this line. Do not repeat it unless they ask why CI events are not arriving.`, offer]
+  const context = [
+    setup?.context,
+    line &&
+      `${line} The user has been shown this line. Do not repeat it unless they ask why CI events are not arriving.`,
+    offer,
+  ]
     .filter(Boolean)
     .join("\n\n");
   const shown = [setup?.line, line].filter(Boolean);
@@ -100,7 +96,7 @@ export function noticeFor(input, launch, pluginRoot, { claudeGh = null, setup = 
   };
 }
 
-/** The setup checks are local and take well under a second; past this they are given up on, inside the hook's 10 s. */
+/** How long the setup checks may take, in ms. They are local and quick, and the hook itself has 10 s. */
 const SETUP_LIMIT_MS = 5000;
 
 function within(ms, promise) {
@@ -121,24 +117,39 @@ function within(ms, promise) {
 }
 
 /**
- * Everything the hook does for one start, or null when it has nothing to say. Nothing is run for a start that is
- * not a launch with a person at it. The claude-gh question and the setup checks run side by side; either failing
- * or running out of time leaves the other's answer standing.
+ * Everything the hook does for one start, or null when it has nothing to say. The claude-gh question and the setup
+ * checks run side by side, and either failing or running out of time leaves the other's answer standing.
  */
-export async function hookOutput(input, { env = process.env, launch = findLaunch(process.ppid), platform = process.platform, claudeGhFor = claudeGhForOffer, setup = setupFor, setupLimitMs = SETUP_LIMIT_MS, telemetry = null } = {}) {
+export async function hookOutput(
+  input,
+  {
+    env = process.env,
+    launch = findLaunch(process.ppid),
+    platform = process.platform,
+    claudeGhFor = claudeGhForOffer,
+    setup = setupFor,
+    setupLimitMs = SETUP_LIMIT_MS,
+    telemetry = null,
+  } = {},
+) {
   if (!isLaunch(input, launch)) return null;
-  // The install ping: only at a launch with a person at it (a script's headless runs are not installs), started before
-  // the checks so that it reads the state folder as the last launch left it, and sent while they run. Nothing here
-  // waits for it: whoever runs the hook gives it its 2 seconds once the hook's answer is written (runHook). Behind a
-  // company proxy that only the channel can go through, the channel sends it instead.
+  // The install ping is started before the checks, so it reads the state folder as the last launch left it. Nothing
+  // waits for it here. Behind a proxy that only the channel can go through, the channel sends it instead.
   if (telemetry && !needsTunnel(env)) void telemetry.ping();
   const [claudeGh, found] = await Promise.all([
     Promise.resolve()
       .then(() => claudeGhFor(env))
       .catch(() => null),
-    within(setupLimitMs, Promise.resolve().then(() => setup(input, env, { platform, launchState: launch.state }))),
+    within(
+      setupLimitMs,
+      Promise.resolve().then(() => setup(input, env, { platform, launchState: launch.state })),
+    ),
   ]);
-  return noticeFor(input, launch, env.CLAUDE_PLUGIN_ROOT, { claudeGh, setup: found, liveEventsUnavailable: liveEventsBlocker(env) !== null });
+  return noticeFor(input, launch, env.CLAUDE_PLUGIN_ROOT, {
+    claudeGh,
+    setup: found,
+    liveEventsUnavailable: liveEventsBlocker(env) !== null,
+  });
 }
 
 function readStdin() {
@@ -166,7 +177,6 @@ async function main(telemetry) {
 
 const invoked = process.argv[1] ? realpathSync(process.argv[1]) : "";
 if (invoked === realpathSync(fileURLToPath(import.meta.url))) {
-  // Ends with status 0 whatever happened. A failure nothing caught is reported as the plugin's own fault first, unless
-  // it is the machine's (telemetry.mjs: the deny-list).
+  // Ends with status 0 whatever happened. A failure nothing caught is reported as the plugin's own fault first.
   void runHook("hook:session-start", main);
 }

@@ -1,0 +1,55 @@
+{
+  "kinds": [
+    "ci.workflow_started",
+    "ci.workflow_succeeded",
+    "ci.workflow_failed",
+    "ci.workflow_cancelled",
+    "ci.approval_waiting",
+    "ci.run_all_done",
+    "ci.job_failed",
+    "ci.job_stuck_queued",
+    "pr.conflict",
+    "pr.conflict_resolved",
+    "pr.merged",
+    "pr.closed",
+    "pr.head_moved",
+    "pr.labels_changed",
+    "pr.ready_for_review",
+    "pr.converted_to_draft",
+    "pr.body_edited",
+    "ci.flaky",
+    "base.red",
+    "base.green",
+    "pr.approved",
+    "pr.changes_requested",
+    "pr.review_thread_added",
+    "pr.review_thread_resolved",
+    "pr.ready_to_merge"
+  ],
+  "autoQuiet": [
+    "ci.workflow_succeeded",
+    "ci.workflow_started",
+    "ci.job_stuck_queued"
+  ],
+  "throttleExempt": [
+    "ci.run_all_done",
+    "pr.merged",
+    "pr.closed"
+  ],
+  "repositoryAttributes": [
+    "branch",
+    "workflow",
+    "job",
+    "labels",
+    "annotations",
+    "labels_added",
+    "labels_removed",
+    "failing",
+    "failed",
+    "cancelled",
+    "reviewer",
+    "path",
+    "base",
+    "requester"
+  ]
+}

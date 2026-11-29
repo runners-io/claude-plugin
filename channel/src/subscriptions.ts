@@ -1,42 +1,43 @@
 /**
- * What this session watches. In memory only: the channel is one process per
- * Claude Code session, so a subscription lives exactly as long as the
- * session, and two sessions never share one.
+ * What this session watches. In memory only: the channel is one process per Claude Code session, so a subscription
+ * lives exactly as long as the session, and two sessions never share one.
  */
-import { EVENT_KINDS, type EventKind, type Snapshot } from "./state.ts";
+import { type EventKind, eventOf, kindsWhere } from "./events/registry.ts";
+import type { Snapshot } from "./events/types.ts";
+import { EVENT_KINDS } from "./state.ts";
 
 /**
- * `hook`: handed over by the PostToolUse hook (hookrequests.ts) for a PR named in a tool's output. `scope`: held
- * because a scope (scopes.ts) covers it, for as long as it is open and in the scope.
+ * Who asked for a watch. `tool`: Claude's subscribe. `auto`: the current branch's PR. `hook`: the PostToolUse hook
+ * (hookrequests.ts), for a PR named in a tool's output. `scope`: a scope (scopes.ts) covers it.
  */
 export type Source = "tool" | "auto" | "hook" | "scope";
 
+/** One watched pull request. */
 export interface Entry {
   readonly key: string;
   readonly repo: string;
   readonly pr: number;
   readonly events: ReadonlySet<EventKind> | "all";
-  /** Who asked: Claude through the subscribe tool, the channel for the current branch, the PostToolUse hook, or a scope. */
   readonly source: Source;
   /** The state last seen, or null before the first look. */
   last: Snapshot | null;
 }
 
-/** Who outranks whom: Claude's own choice, then the hook's hand-over, then the branch's automatic watch. */
 /**
- * The most pull requests one session watches, and the most of those the hook may add. Each costs requests on the
- * user's own GitHub budget and is a source of text in the conversation.
+ * The most pull requests one session watches. Each costs requests on the user's own GitHub budget and is a source of
+ * text in the conversation.
  */
 export const MAX_SUBSCRIPTIONS = 20;
+/** The most of those the hook may add. */
 export const MAX_HOOK_SUBSCRIPTIONS = 5;
 
 /**
- * The kinds the branch's automatic watch leaves out unless asked for: one per workflow, and a stuck job. They were
- * most of what a session was told and acted on least; ci.run_all_done says when all CI on the head has finished,
- * which workflows did not succeed, and whether the pull request may be ready to merge. subscribe with events still
- * gets them.
+ * The kinds the branch's automatic watch leaves out unless asked for: the per-workflow ones, and a stuck job.
+ * ci.run_all_done already says which workflows did not succeed. subscribe with events still gets them.
  */
-export const AUTO_QUIET_KINDS: readonly EventKind[] = ["ci.workflow_succeeded", "ci.workflow_started", "ci.job_stuck_queued"];
+export const AUTO_QUIET_KINDS: readonly EventKind[] = kindsWhere((e) => e.autoQuiet !== false).sort(
+  (a, b) => Number(eventOf(a).autoQuiet) - Number(eventOf(b).autoQuiet),
+);
 
 /** What the automatic watch pushes: every kind but AUTO_QUIET_KINDS. */
 export const AUTO_EVENTS: readonly EventKind[] = EVENT_KINDS.filter((k) => !AUTO_QUIET_KINDS.includes(k));
@@ -46,8 +47,7 @@ export const MAX_MUTES = 50;
 
 /**
  * What this session no longer wants to hear: a pull request (`repo` and `pr`), some kinds on every pull request,
- * both, or one workflow (its cleaned name, matched exactly). Every field given must match. In memory only, like the
- * subscriptions, so a mute is this session's alone and ends with it.
+ * both, or one workflow (its cleaned name, matched exactly). Every field given must match. In memory only.
  */
 export interface Mute {
   readonly repo?: string;
@@ -77,6 +77,7 @@ function muteKey(m: Mute): string {
   return JSON.stringify([pr, m.kinds ? [...m.kinds].sort() : [], m.workflow ?? ""]);
 }
 
+/** This session's mutes, at most MAX_MUTES. */
 export class Mutes {
   private readonly entries = new Map<string, Mute>();
 
@@ -94,6 +95,7 @@ export class Mutes {
     return this.entries.delete(muteKey(m));
   }
 
+  /** Removes every mute. Answers how many there were. */
   clear(): number {
     const n = this.entries.size;
     this.entries.clear();
@@ -138,41 +140,41 @@ export class Mutes {
   }
 }
 
-// A scope never takes a pull request from anyone else: it only fills in the ones nobody asked for.
+/** Who outranks whom. A scope never takes a pull request from anyone else: it fills in the ones nobody asked for. */
 const RANK: Record<Source, number> = { tool: 2, hook: 1, auto: 0, scope: -1 };
 
+/** A pull request's key in every per-PR map. Repository names are case-insensitive on GitHub. */
 export function keyOf(repo: string, pr: number): string {
   return `${repo.toLowerCase()}#${pr}`;
 }
 
+/** Whether a subscription asked for this kind of event. */
 export function wants(entry: Entry, kind: EventKind): boolean {
   return entry.events === "all" || entry.events.has(kind);
 }
 
-/**
- * What a scope holds now, as the poller last worked it out, for list_subscriptions: the pull requests it watches, how
- * many more it would watch but for the session's cap, and whether GitHub's list was cut at its first page.
- */
+/** What a scope holds now, as the poller last worked it out, for list_subscriptions. */
 export interface ScopeHolding {
   readonly held: readonly number[];
-  /** Open pull requests the scope covers that are not watched, because the session watches MAX_SUBSCRIPTIONS already. */
+  /** Open pull requests the scope covers that are not watched, because the session is at MAX_SUBSCRIPTIONS. */
   readonly leftOut: number;
   /** GitHub's list came back full: the repository may hold more open pull requests than the scope has seen. */
   readonly more: boolean;
-  /** Why the scope holds nothing new just now (GitHub does not show the repository, or the login is not known), or null. */
+  /** Why the scope holds nothing new just now (the repository is not shown, or the login is not known), or null. */
   readonly problem: string | null;
 }
 
+/** The pull requests this session watches, with its mutes and what each scope holds. */
 export class Subscriptions {
   private readonly entries = new Map<string, Entry>();
   /** This session's mutes: held beside the subscriptions so the tools and the poller share them. */
   readonly mutes = new Mutes();
-  /** Per scoped repository (lower-cased): what its scope holds, written by the poller and read by list_subscriptions. */
+  /** Per scoped repository (lower-cased): what its scope holds. The poller writes it, list_subscriptions reads it. */
   readonly scopeHoldings = new Map<string, ScopeHolding>();
 
   /**
-   * The pull request a scope holds that goes first when the session is full and somebody who outranks a scope (Claude,
-   * the hook) wants a place: the lowest-numbered, so the oldest. None when no scope holds any.
+   * The pull request a scope gives up first when the session is full and a higher-ranked source wants a place: the
+   * lowest-numbered, so the oldest. None when no scope holds any.
    */
   oldestScopeEntry(): Entry | undefined {
     let oldest: Entry | undefined;
@@ -180,16 +182,28 @@ export class Subscriptions {
     return oldest;
   }
 
-  /** Adds or replaces, never with a lower-ranked source: Claude's own beats the hook's, then the branch's, then a scope's. */
-  add(input: { repo: string; pr: number; events?: readonly EventKind[] | "all"; source: Source; last?: Snapshot | null }): Entry {
+  /** Adds or replaces, never with a lower-ranked source (RANK). */
+  add(input: {
+    repo: string;
+    pr: number;
+    events?: readonly EventKind[] | "all";
+    source: Source;
+    last?: Snapshot | null;
+  }): Entry {
     const key = keyOf(input.repo, input.pr);
     const existing = this.entries.get(key);
     if (existing && RANK[existing.source] > RANK[input.source]) return existing;
-    // The branch's automatic watch, the hook's hand-over (usually the PR just opened in this session) and a scope, unless
-    // told otherwise, leave out the per-workflow kinds (AUTO_QUIET_KINDS). Only Claude's subscribe gets every kind unasked.
+    // Only Claude's subscribe gets every kind unasked. The other sources leave out AUTO_QUIET_KINDS.
     const asked = input.events ?? (input.source === "tool" ? "all" : AUTO_EVENTS);
     const events = asked === "all" ? "all" : new Set(asked);
-    const entry: Entry = { key, repo: input.repo, pr: input.pr, events, source: input.source, last: input.last ?? existing?.last ?? null };
+    const entry: Entry = {
+      key,
+      repo: input.repo,
+      pr: input.pr,
+      events,
+      source: input.source,
+      last: input.last ?? existing?.last ?? null,
+    };
     this.entries.set(key, entry);
     return entry;
   }

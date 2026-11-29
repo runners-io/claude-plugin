@@ -1,40 +1,37 @@
 #!/usr/bin/env node
-// PostToolUse hook: hands the PRs a tool call's output names in the session's OWN repository to this session's
-// runners-io channel, which watches one if it is new and the signed-in login opened it, and tells Claude when Claude
-// itself opened it.
+// PostToolUse hook: hands the pull requests a tool call's output names to this session's runners-io channel, and
+// tells Claude when Claude itself opened one.
 //
-// A prompt to subscribe can be ignored, and most PRs are opened by scripts whose command never says `gh pr create`,
-// so the hook hands the PR over instead: a file per PR under `<shared root>/requests/<claude pid>/`, which the
-// channel (channel/src/hookrequests.ts) reads. A PR URL in output is text anyone can write (a log, a README, a
-// comment), so only a PR in the repository the session's folder belongs to is handed over (or, when the folder's
-// clone is a fork, in the repository its `upstream` remote names, where a fork's pull requests are opened), only when
-// the channel is on and automatic subscription is not off; the channel then keeps it only if GitHub says it is open,
-// was created minutes ago and was opened by the signed-in login. Otherwise Claude is asked to subscribe, as before.
+// A prompt to subscribe can be ignored, and most PRs are opened by scripts whose command never says `gh pr create`.
+// So the hook writes a file per PR under `<shared root>/requests/<claude pid>/`, which the channel reads
+// (channel/src/hookrequests.ts). A PR URL in output is text anyone can write (a log, a README, a comment), so only a
+// PR in the session folder's own repository is handed over, or in its `upstream` remote's when the clone is a fork.
+// The channel keeps it only if GitHub says it is open, new and opened by the signed-in login.
 //
-// It never blocks anything: every path exits 0, and it prints nothing unless
-// it found the PR it is talking about. Dependency-free plain JavaScript, so it
-// runs on Node 20 with nothing installed.
-//
-// Input (stdin): Claude Code's PostToolUse JSON. It hands over the PR URLs in
-//   - any Bash call's output (at most 5), and tells Claude only when the command ran `gh pr create`;
-//   - an MCP tool named like `create_pull_request` (the GitHub MCP server), reading the URL in its result.
+// It never blocks: every path exits 0, and it prints nothing unless it found the PR it is talking about.
+// Dependency-free plain JavaScript, Node 20. Input (stdin): Claude Code's PostToolUse JSON, for a Bash call or an
+// MCP tool named like `create_pull_request`.
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { findLaunch } from "./launch.mjs";
-import { findProgram } from "./programs.mjs";
-import { readsGitHubCom } from "./proxy.mjs";
+import { PULL_URL, repoOfRemote } from "../lib/github-names.mjs";
+import { findLaunch } from "../lib/launch.mjs";
+import { cacheRoot } from "../lib/paths.mjs";
+import { ensureOwnFolder, writeFileAtomic } from "../lib/private-fs.mjs";
+import { findProgram } from "../lib/programs.mjs";
+import { readsGitHubCom } from "../lib/proxy.mjs";
+import { runSync } from "../lib/run.mjs";
 
-const PR_URL_ALL = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)\/pull\/(\d{1,9})(?![\d])/g;
+const PR_URL_ALL = new RegExp(`${PULL_URL}(?![\\d])`, "g");
 /** At most this many PRs are handed over from one tool call's output (a long log can name dozens). */
 const MAX_REQUESTS = 5;
-const PR_URL = /https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)\/pull\/(\d{1,9})(?![\d])/;
+/** How long one git command may take: a hook must never hold up the tool call it follows. */
+const GIT_TIMEOUT_MS = 3000;
+const PR_URL = new RegExp(`${PULL_URL}(?![\\d])`);
 /** A line that is a PR's address and nothing else, as `gh pr create` prints it. */
-const PR_URL_LINE = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)\/pull\/(\d{1,9})\/?$/;
+const PR_URL_LINE = new RegExp(`^${PULL_URL}/?$`);
 const GH_PR_CREATE = /(?:^|[\s;&|(])gh\s+pr\s+create\b/;
 const CREATE_TOOL = /^mcp__.+__create_pull_request$/;
 
@@ -59,16 +56,14 @@ function text(value) {
   }
 }
 
-/** The session's repositories as a list: `own` is one `owner/name`, or several (a fork and the repository it was forked from). */
+/** The session's repositories as a lower-case list: `own` is one `owner/name` or several (a fork and its parent). */
 function repos(own) {
   return (Array.isArray(own) ? own : [own]).filter((r) => typeof r === "string" && r).map((r) => r.toLowerCase());
 }
 
 /**
- * The PR this session just opened, as text asking Claude to subscribe, or null. `own` is the session folder's
- * repository, or a list of them (a fork's own and the one it was forked from). Only the create's own result counts: for Bash, the last line of output when that line is nothing but the
- * PR's address (what `gh pr create` prints), and only a PR in `own`. Anything else in the output -- a log, a README, a
- * failed create's text -- is whoever wrote it, so a stranger's PR address there is never offered to Claude.
+ * The PR this session just opened, as text asking Claude to subscribe, or null. Only the create's own result counts:
+ * anything else in the output (a log, a README) is text a stranger can write, so a PR named there is never offered.
  */
 export function contextFor(input, own) {
   const created = createdPr(input, own);
@@ -84,7 +79,10 @@ export function contextFor(input, own) {
   );
 }
 
-/** The PR a create in this tool call made, in one of the session's own repositories `own`, or null (see contextFor). */
+/**
+ * The PR a create in this tool call made, in one of the session's repositories `own`, or null. For Bash, only a last
+ * output line that is nothing but the PR's address, as `gh pr create` prints it.
+ */
 export function createdPr(input, own) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const session = repos(own);
@@ -96,7 +94,12 @@ export function createdPr(input, own) {
     if (!GH_PR_CREATE.test(command)) return null;
     const res = input.tool_response;
     const stdout = typeof res?.stdout === "string" ? res.stdout : "";
-    const last = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1) ?? "";
+    const last =
+      stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .at(-1) ?? "";
     m = PR_URL_LINE.exec(last);
   } else if (CREATE_TOOL.test(tool)) {
     m = PR_URL.exec(text(input.tool_response));
@@ -135,62 +138,28 @@ export function prsIn(input) {
   return [...seen.values()];
 }
 
-/** The folder the channel defaults to for shared state (channel/src/shared.ts defaultSharedRoot). */
-export function defaultRoot(env = process.env) {
-  return join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "runners-io");
-}
-
-/** A plain folder (never a symlink) owned by this user, made 0700; throws otherwise. */
-function ownFolder(dir) {
-  try {
-    mkdirSync(dir, { mode: 0o700 });
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-  }
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${dir} is not a plain folder`);
-  if (process.getuid && st.uid !== process.getuid()) throw new Error(`${dir} belongs to another user`);
-  chmodSync(dir, 0o700);
-}
-
 /**
- * Hands each PR to the channel of the Claude process `claudePid`: one file per PR under
- * `<root>/requests/<claudePid>/`, which that channel reads, deletes and subscribes to (channel/src/hookrequests.ts).
- * The channel, not the hook, decides whether the PR is new enough to watch. Answers how many were written.
+ * Writes one file per PR under `<root>/requests/<claudePid>/` for that Claude process's channel, and answers how
+ * many. The channel, not the hook, decides whether a PR is new enough to watch.
  */
 export function handOver(prs, { claudePid, root, now }) {
   if (!Number.isSafeInteger(claudePid) || claudePid < 2 || prs.length === 0) return 0;
   let written = 0;
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    ownFolder(root);
-    ownFolder(join(root, "requests"));
+    ensureOwnFolder(root);
+    ensureOwnFolder(join(root, "requests"));
     const dir = join(root, "requests", String(claudePid));
-    ownFolder(dir);
+    ensureOwnFolder(dir);
     for (const { repo, pr } of prs) {
       const name = createHash("sha256").update(`${repo.toLowerCase()}#${pr}`).digest("hex").slice(0, 24);
-      const tmp = join(dir, `.${name}.${process.pid}.tmp`);
-      writeFileSync(tmp, JSON.stringify({ repo, pr, at: now }), { mode: 0o600 });
-      renameSync(tmp, join(dir, `${name}.json`));
+      writeFileAtomic(join(dir, `${name}.json`), JSON.stringify({ repo, pr, at: now }));
       written++;
     }
   } catch {
     // Not our folder, or no disk: the prompt below still asks Claude to subscribe.
   }
   return written;
-}
-
-/**
- * The hook's work: hand every PR the output names to this session's channel, and, when Claude itself just
- * opened one, tell it so. Returns the additionalContext, or null.
- */
-/** `owner/name` of a GitHub remote URL (https, git@ or ssh://), or null. The channel's git.ts reads remotes the same way. */
-export function repoOfRemote(url) {
-  const m =
-    /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com(?::22)?\/)([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(
-      String(url ?? "").trim(),
-    );
-  return m && m[2] !== "." && m[2] !== ".." ? `${m[1]}/${m[2]}` : null;
 }
 
 /**
@@ -202,37 +171,40 @@ export function repoOfFolder(cwd, remote = "origin", env = process.env) {
   const git = findProgram("git", env);
   if (!git) return null;
   try {
-    return repoOfRemote(execFileSync(git, ["-C", cwd, "remote", "get-url", remote], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }));
+    return repoOfRemote(runSync(git, ["-C", cwd, "remote", "get-url", remote], { timeoutMs: GIT_TIMEOUT_MS }));
   } catch {
     return null;
   }
 }
 
-/**
- * The repository the folder's clone was forked from, as the clone says it: its `upstream` remote on GitHub, or null.
- * The channel also asks GitHub (channel/src/forks.ts); the hook makes no request, so it knows a parent only by this
- * remote. Without one, the channel's own watch of the branch finds a pull request on the parent a little later.
- */
+/** The repository the clone was forked from, read from its `upstream` remote, or null. The hook makes no request. */
 function parentOfFolder(cwd) {
   return repoOfFolder(cwd, "upstream");
 }
 
 /**
- * The text for Claude, or null. `launch` is called only when the output names a PR (it walks the process table);
- * `repoOf` gives the session folder's repository and `parentOf` the one it was forked from, if the clone says so;
- * `env` carries the plugin's settings.
+ * The hook's work: hands every PR the output names to this session's channel, and returns the text for Claude, or
+ * null. `launch` is called only when the output names a PR, because it walks the process table.
  */
-export function handle(input, { launch, root, now, env = process.env, repoOf = repoOfFolder, parentOf = parentOfFolder }) {
+export function handle(
+  input,
+  { launch, root, now, env = process.env, repoOf = repoOfFolder, parentOf = parentOfFolder },
+) {
   const prs = prsIn(input);
   if (!prs.length) return null;
-  // The addresses read here are github.com's. With the plugin set to another GitHub host (RUNNERS_IO_GITHUB_API), the
-  // channel would ask that server about them, where the same name is another repository: nothing is handed over or said.
+  // The addresses read here are github.com's. With another GitHub host set (RUNNERS_IO_GITHUB_API), the same name is
+  // another repository there, so nothing is handed over or said.
   if (!readsGitHubCom(env)) return null;
   const origin = repoOf(input?.cwd);
   // The session's own repositories: the folder's, and for a fork the one its pull requests are opened on.
   const own = origin ? [origin, parentOf(input?.cwd)].filter(Boolean) : [];
   const prompt = contextFor(input, own);
-  if (String(env.RUNNERS_IO_AUTO_SUBSCRIBE ?? "").trim().toLowerCase() === "off") return prompt;
+  if (
+    String(env.RUNNERS_IO_AUTO_SUBSCRIBE ?? "")
+      .trim()
+      .toLowerCase() === "off"
+  )
+    return prompt;
   const session = repos(own);
   const mine = prs.filter((p) => session.includes(p.repo.toLowerCase()));
   if (!mine.length) return prompt;
@@ -259,21 +231,27 @@ async function main() {
   } catch {
     return;
   }
-  const context = handle(input, { launch: () => findLaunch(process.ppid), root: defaultRoot(), now: Date.now() });
+  const context = handle(input, { launch: () => findLaunch(process.ppid), root: cacheRoot(), now: Date.now() });
   if (!context) return;
-  process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } })}\n`);
+  process.stdout.write(
+    `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } })}\n`,
+  );
 }
 
 const invoked = process.argv[1] ? realpathSync(process.argv[1]) : "";
 if (invoked === realpathSync(fileURLToPath(import.meta.url))) {
   main().then(
     () => process.exit(0),
-    // A failure nothing caught: reported as the plugin's own fault unless it is the machine's (telemetry.mjs), within
-    // its 2 seconds, and then status 0 as always. Loaded only here, so a hook that works never pays for it.
+    // A failure nothing caught is reported as the plugin's own fault, then status 0 as always. The telemetry module is
+    // loaded only here, so a hook that works never pays for it.
     (error) =>
-      import("./telemetry.mjs")
-        .then(({ createTelemetry, manifestVersion }) => createTelemetry({ component: "hook:pr-created", version: manifestVersion() }).report(error))
-        .catch(() => {})
+      import("../lib/telemetry/sender.mjs")
+        .then(({ createTelemetry, manifestVersion }) =>
+          createTelemetry({ component: "hook:pr-created", version: manifestVersion() }).report(error),
+        )
+        .catch(() => {
+          // A fault report that cannot be sent is dropped: the hook still exits 0.
+        })
         .finally(() => process.exit(0)),
   );
 }

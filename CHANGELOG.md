@@ -1,9 +1,26 @@
 # Changelog
 
-What each release of the runners.io plugin for Claude Code changed. Every release has a tag of its own (`v0.4.2`), and
-a tag is never moved once it is published. To move to a newer release, see [Install](README.md#install).
+What each release of the runners.io plugin for Claude Code changed. Every release has a tag of its own (`v0.5.0`), and
+a tag is never moved once it is published. To move to a newer release, see [Install](README.md#install). [docs/releases.md](docs/releases.md) says how a release is made.
 
-## 0.4.2
+## [0.5.0] - 2026-11-29
+
+**A clean-up release. Nothing you do with the plugin changes.**
+
+- **The reference has moved out of the README into `docs/`.** The README is now a short introduction. Events,
+  configuration, telemetry, security, data flows, troubleshooting and the event log each have a page of their own, and
+  `docs/architecture.md` and `docs/decisions/` say how the plugin is built and why.
+- **Contributing.** `CONTRIBUTING.md` says how to propose a change and why the CI check on a fork's pull request is red.
+  A bug is now reported through a form that asks for the versions and the doctor's output, and there is a code of
+  conduct.
+- **Every release has a GitHub Release**, with that version's section of this changelog as its notes.
+- **An event of a kind the plugin does not know is now an error**, reported as the plugin's own fault, where it used to
+  be sent with the text "undefined". No released version sends such an event.
+- **Inside:** the code is rearranged into smaller modules with one job each, shared rules have a single home in `lib/`,
+  comments are held to one policy, and the tests are grouped by what they test. Versions 0.4.3 to 0.4.9 were the steps
+  of this work and were not published.
+
+## [0.4.2] - 2026-11-26
 
 **Works with no runners.io account, and installs nothing of runners.io's.**
 
@@ -20,7 +37,7 @@ a tag is never moved once it is published. To move to a newer release, see [Inst
   sends runners.io nothing: no install ping and no report of the plugin's own faults. The environment variables still
   work (`RUNNERS_IO_TELEMETRY=off`, `DO_NOT_TRACK=1`, and Claude Code's own `DISABLE_TELEMETRY` and
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`). `/runners-io:doctor` says whether it is on, and which setting turned it
-  off. What is sent has not changed; the README's [Telemetry](README.md#telemetry) section lists every field.
+  off. What is sent has not changed; [docs/telemetry.md](docs/telemetry.md) lists every field.
 
 **Claude asks before it fixes a failing run.**
 
@@ -50,19 +67,19 @@ a tag is never moved once it is published. To move to a newer release, see [Inst
 
 **Also.**
 
-- A new README, with a [Telemetry](README.md#telemetry) section and one table of every file the plugin writes.
+- A new README, with a Telemetry section and one table of every file the plugin writes.
 - This changelog, a supported-versions line in `SECURITY.md`, and a note on the tests' made-up tokens.
 - This repository's own CI now runs on runners.io runners.
 - The README now says Claude Code v2.1.271 or later, not v2.1.80. The plugin's options are picked from fixed lists,
   and Claude Code's documentation says a plugin that declares such a list does not load on a version before v2.1.271.
   That was already so for the channel's two options; only the stated minimum was wrong.
 
-## 0.4.1
+## [0.4.1] - 2026-11-26
 
 - The plugin's own tests no longer send anything to runners.io, and a test that could hang the release check is fixed.
   Nothing a user sees changed.
 
-## 0.4.0
+## [0.4.0] - 2026-11-26
 
 - The plugin began sending runners.io two kinds of message: one when it is installed or updated, and one when the
   plugin's own code fails. `RUNNERS_IO_TELEMETRY=off` or `DO_NOT_TRACK=1` turns both off. The
@@ -74,3 +91,8 @@ The `0.3` releases sent runners.io nothing of their own. In short: 0.3.16 watche
 you opt in; 0.3.15 goes through a company proxy and finds a fork's pull request on the repository it was forked from;
 0.3.14 added the setup checks at launch and `/runners-io:doctor`; 0.3.13 added repository scopes; 0.3.0 made every
 event say what to do, and added per-session mutes. The tags and their commits hold the detail.
+
+[0.5.0]: https://github.com/runners-io/claude-plugin/compare/v0.4.2...v0.5.0
+[0.4.2]: https://github.com/runners-io/claude-plugin/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/runners-io/claude-plugin/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/runners-io/claude-plugin/compare/v0.3.16...v0.4.0

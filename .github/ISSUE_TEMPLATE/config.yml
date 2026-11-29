@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/runners-io/claude-plugin/security/advisories/new
+    about: Privately, never in a public issue. SECURITY.md says what to include.
+  - name: A question about runners.io itself
+    url: https://www.runners.io/docs/help/support
+    about: Runners, billing or your account. This repository is only the Claude Code plugin.

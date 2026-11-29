@@ -1,48 +1,42 @@
 /**
- * The smallest MCP stdio server a one-way channel needs, written by hand so
- * the bundle carries no SDK and installs nothing at run time.
+ * The smallest MCP stdio server a one-way channel needs, written by hand so the bundle carries no SDK and installs
+ * nothing at run time.
  *
- * WHAT IT DECLARES, AND WHAT IT DOES NOT:
- * - `capabilities.experimental['claude/channel']: {}`, which is what makes
- *   Claude Code register it as a channel;
- * - `tools`, when it is given a ToolHost: the subscribe tools (tools.ts),
- *   which change only what this process watches. There is still no reply
- *   tool: nothing Claude does is sent anywhere through the channel;
- * - NO `claude/channel/permission`: declaring it would let Claude Code forward
- *   tool-approval prompts here, and a CI event must never approve Bash, Write
- *   or Edit. The key is absent rather than `false`, because Claude Code before
- *   v2.1.234 read `false` as declared (channels-reference, "Server options").
+ * It declares `capabilities.experimental['claude/channel']: {}`, which makes Claude Code register it as a channel,
+ * and `tools` when it is given a ToolHost. There is no reply tool: nothing Claude does is sent anywhere through the
+ * channel. It does not declare `claude/channel/permission`: that would let Claude Code forward tool-approval prompts
+ * here, and a CI event must never approve Bash, Write or Edit. The key is absent, not `false`, because some Claude
+ * Code versions read `false` as declared.
  *
- * THE PROTOCOL IS PINNED below revision 2026-07-28. On Claude Code's v2 MCP
- * client a channel server that negotiates revision 2026-07-28 is not registered as a
- * channel, because that revision cannot carry channel messages (mcp.md, "Push
- * messages with channels"). `MCP_PROTOCOL_NEGOTIATION=legacy` fixes that from
- * the CLIENT side, which a plugin cannot set for the user; answering
- * `initialize` with an earlier revision fixes it from ours, whatever the
- * client's setting.
+ * The protocol is pinned below revision 2026-07-28, which cannot carry channel messages. Answering `initialize` with
+ * an earlier revision works whatever the client's negotiation setting is.
  */
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-
+import { errorMessage } from "../../lib/errors.mjs";
 import type { ChannelMessage } from "./format.ts";
 import { log } from "./log.ts";
-import type { ToolHost } from "./tools.ts";
+import type { ToolHost } from "./tools/types.ts";
 
 /** Newest first. Revision 2026-07-28 is deliberately absent. */
 export const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
 
+/** The revision answered to `initialize`: the client's when it is supported, otherwise a fixed earlier one. */
 export function chooseProtocol(requested: unknown): string {
   return typeof requested === "string" && (SUPPORTED_PROTOCOLS as readonly string[]).includes(requested)
     ? requested
     : "2025-06-18";
 }
 
+/** What makes Claude Code register the server as a channel. It holds no `claude/channel/permission` key. */
 export const CAPABILITIES = { experimental: { "claude/channel": {} } } as const;
 
+/** The capabilities declared: the channel's, and `tools` when there are tools. */
 export function capabilities(withTools: boolean): Record<string, unknown> {
   return withTools ? { tools: {}, ...CAPABILITIES } : CAPABILITIES;
 }
 
+/** What `startMcp` is given: the streams, the server's identity, the tools and the lifecycle callbacks. */
 export interface McpOptions {
   readonly input: Readable;
   readonly output: Writable;
@@ -57,11 +51,12 @@ export interface McpOptions {
   readonly tools?: ToolHost;
   /**
    * Told when a tool threw instead of answering, and when a message could not be handled or answered at all (`tool`
-   * null). The client is answered as before; this is where the channel reports a fault of its own (main.ts).
+   * null). The client is still answered. This is where the channel reports a fault of its own (main.ts).
    */
   readonly onFault?: (error: unknown, tool: string | null) => void;
 }
 
+/** The running server: the one thing it sends unasked is a channel event. */
 export interface McpServer {
   /** Pushes one channel event. Resolves when it is written, which is all Claude Code acknowledges. */
   notify(message: ChannelMessage): Promise<void>;
@@ -69,12 +64,15 @@ export interface McpServer {
 
 type Id = string | number;
 
+/** Starts answering JSON-RPC, one message a line, on the given streams. */
 export function startMcp(opts: McpOptions): McpServer {
   let ready = false;
 
   const write = (payload: Record<string, unknown>) =>
     new Promise<void>((resolve, reject) => {
-      opts.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`, (error) => (error ? reject(error) : resolve()));
+      opts.output.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`, (error) =>
+        error ? reject(error) : resolve(),
+      );
     });
   const reply = (id: Id, result: unknown) => write({ id, result });
   const fail = (id: Id, code: number, message: string) => write({ id, error: { code, message } });
@@ -113,20 +111,20 @@ export function startMcp(opts: McpOptions): McpServer {
           return;
         }
         const name = typeof params.name === "string" ? params.name : "";
-        const args = params.arguments && typeof params.arguments === "object" ? (params.arguments as Record<string, unknown>) : {};
+        const args =
+          params.arguments && typeof params.arguments === "object" ? (params.arguments as Record<string, unknown>) : {};
         let result: { text: string; isError?: boolean };
         try {
           result = await opts.tools.call(name, args);
         } catch (error) {
-          log(`tool ${name}: ${(error as Error).message}`);
+          log(`tool ${name}: ${errorMessage(error)}`);
           opts.onFault?.(error, name);
-          result = { text: `the ${name} tool failed: ${(error as Error).message}`, isError: true };
+          result = { text: `the ${name} tool failed: ${errorMessage(error)}`, isError: true };
         }
         await reply(id, { content: [{ type: "text", text: result.text }], isError: result.isError === true });
         return;
       }
-      // Not declared, so a client should not ask; answered empty so one that
-      // does sees a server with nothing to offer rather than an error.
+      // Not declared, so a client should not ask. One that does sees a server with nothing to offer, not an error.
       case "prompts/list":
         await reply(id, { prompts: [] });
         return;
@@ -142,7 +140,7 @@ export function startMcp(opts: McpOptions): McpServer {
   };
 
   const unhandled = (e: unknown) => {
-    log(`mcp: ${(e as Error).message}`);
+    log(`mcp: ${errorMessage(e)}`);
     opts.onFault?.(e, null);
   };
 

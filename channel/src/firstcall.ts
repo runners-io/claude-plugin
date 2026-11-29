@@ -1,33 +1,27 @@
 /**
  * What GitHub answers, noted for the next launch.
  *
- * Some ways a machine is not ready show only in GitHub's answers: a login it refuses, a classic token with no `repo`
- * scope, an organisation whose single sign-on the login is not authorised for, a certificate that does not verify
- * (a company network that inspects HTTPS). The channel tells the session about the first two as events, but a session
- * started without the channel flag is shown no event at all. So the client reports what each answer says about the
- * login (github.ts Observation), and this recorder keeps it in a small file in the plugin's state folder, which the
- * SessionStart hook reads at the next launch (hooks/readiness.mjs).
+ * Some ways a machine is not ready show only in GitHub's answers: a refused login, a token with no `repo` scope, single
+ * sign-on, a certificate that does not verify. A session started without the channel flag is shown no event, so the
+ * answers are kept in a small file in the state folder, which the SessionStart hook reads at the next launch.
  *
- * The file holds kinds, counts and times, and where the token came from (`env` or `gh`). It holds no token, no
- * response body, and no repository or organisation name: an organisation is kept as 16 hex characters of a hash, only
- * so that one organisation's good answer does not clear another's refusal.
+ * The file holds kinds, counts, times and where the token came from. It holds no token, no response body and no
+ * repository or organisation name: an organisation is kept as 16 hex characters of a hash.
  *
- * A good answer takes a refusal off the record again. Writes are rare: a refusal is written at most once in
- * WRITE_EVERY_MS however often it is seen, and a good answer is written once and then costs nothing while there is
- * nothing to clear. Two sessions writing in the same instant can lose one of the two notes; the next answer of that
- * kind writes it again. Nothing
- * here can fail a read: every path is wrapped, and a state folder that cannot be written just means nothing is noted.
+ * A good answer takes a refusal off the record. Nothing here can fail a read.
  */
-import { clearFirstCall, ownerKey, projectKey, readFirstCall, recordFirstCall } from "../../hooks/readiness.mjs";
-import type { Observation } from "./github.ts";
+import { clearFirstCall, readFirstCall, recordFirstCall } from "../../lib/readiness/first-call.mjs";
+import { ownerKey, projectKey } from "../../lib/readiness/store.mjs";
+import type { Observation } from "./github/transport.ts";
 
-/** A kind already on the record is written again at most this often. */
+/** A kind already on the record is written again at most this often (ms). */
 export const WRITE_EVERY_MS = 10 * 60_000;
 
 type Env = Record<string, string | undefined>;
 
-/** The kinds a good answer clears: the first two whoever answers, the last two only for the organisation that answers. */
+/** The kinds any good answer clears. */
 const CLEARED_BY_OK = ["token_rejected", "cert_error"] as const;
+/** The kinds a good answer clears only for the organisation that answers. */
 const CLEARED_BY_OWNER = ["sso", "forbidden"] as const;
 
 function ownerOf(path: string): string | null {
@@ -35,6 +29,7 @@ function ownerOf(path: string): string | null {
   return m ? ownerKey(m[1]) : null;
 }
 
+/** Keeps what GitHub's answers say about the login, for the next launch's setup checks. It never throws. */
 export class FirstCallRecorder {
   private readonly env: Env;
   private readonly project: string;
@@ -51,6 +46,7 @@ export class FirstCallRecorder {
     this.now = now;
   }
 
+  /** Notes one answer: a refusal goes on the record, and a good answer takes the refusals it disproves off it. */
   observe(o: Observation): void {
     try {
       const owner = ownerOf(o.path);
@@ -81,18 +77,18 @@ export class FirstCallRecorder {
           this.record(o.what, o);
       }
     } catch {
-      // never a reason to fail a read
+      // Never a reason to fail a read.
     }
   }
 
-  /** What GitHub says of this project's repository: a fork is noted under the project, and taken off when it is not one. */
+  /** Notes whether this project's repository is a fork: noted under the project, and taken off when it is not one. */
   fork(isFork: boolean): void {
     try {
       const now = this.now();
       if (isFork) recordFirstCall(this.env, "fork", { project: this.project, now });
       else clearFirstCall(this.env, ["fork"], { project: this.project, now });
     } catch {
-      // never a reason to fail a read
+      // Never a reason to fail a read.
     }
   }
 

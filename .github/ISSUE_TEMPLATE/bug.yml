@@ -1,0 +1,72 @@
+name: Bug report
+description: Something the plugin does wrong, or does not do.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report.
+
+        **Before you paste anything, take out tokens and the names of private repositories, organisations and
+        branches.** This issue is public. For a vulnerability, do not open an issue: use
+        [private vulnerability reporting](https://github.com/runners-io/claude-plugin/security/advisories/new).
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: "`claude plugin list` shows it."
+      placeholder: "0.5.0"
+    validations:
+      required: true
+  - type: input
+    id: claude-code-version
+    attributes:
+      label: Claude Code version
+      description: "`claude --version` shows it."
+      placeholder: "2.1.271"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Windows (WSL)
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: "`node --version` shows it."
+      placeholder: "v24.0.0"
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of /runners-io:doctor
+      description: Run `/runners-io:doctor` in Claude Code and paste what it prints. Remove private names first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, what you expected, and what happened.
+      placeholder: |
+        1. Started Claude Code with ...
+        2. Opened a pull request ...
+        3. Expected ...
+        4. Got ...
+    validations:
+      required: true
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have removed tokens and the names of private repositories, organisations and branches.
+          required: true

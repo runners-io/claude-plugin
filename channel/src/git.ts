@@ -1,26 +1,18 @@
-/**
- * Which repository and branch the session is in, read from git in the
- * project directory every poll, so a `git switch` mid-session moves the
- * channel to the new branch without a restart.
- *
- * git is run with execFile (no shell), a fixed argv and a short timeout, by its absolute path from PATH
- * (hooks/programs.mjs): the folder it reads is a repository, and a file named git in it must never be the one that runs.
- */
-import { execFile } from "node:child_process";
+import { repoOfRemote } from "../../lib/github-names.mjs";
+import { findProgram } from "../../lib/programs.mjs";
+import { readsGitHubCom } from "../../lib/proxy.mjs";
+import { run } from "../../lib/run.mjs";
 
-import { findProgram } from "../../hooks/programs.mjs";
-import { readsGitHubCom } from "../../hooks/proxy.mjs";
-
+/** What the session's folder says it works on: the repository, the branch and what it has pushed. */
 export interface GitScope {
   /** `owner/name` on GitHub, or null when origin is not a GitHub remote, or not on the GitHub host the plugin reads. */
   readonly repo: string | null;
   /** The checked-out branch, or null when HEAD is detached or there is no repo. */
   readonly branch: string | null;
   /**
-   * The commit `origin/<branch>` names in this clone (`refs/remotes/origin/<branch>`), or null when there is none. A
-   * `git push` from the session's folder moves it, so a change is the session's own push (cadence.ts OWN_PUSH_FAST_MS);
-   * `readPushed` reads the same ref for every other watched PR's branch, which a push from a worktree moves.
-   * Read from the clone, never from GitHub. Absent where a scope is not read from git.
+   * The commit `refs/remotes/origin/<branch>` names in this clone, or null when there is none. Read from the clone,
+   * never from GitHub. A change means the session pushed (cadence.ts OWN_PUSH_FAST_MS). Absent where a scope is not
+   * read from git.
    */
   readonly pushed?: string | null;
   /**
@@ -30,44 +22,29 @@ export interface GitScope {
   readonly upstream?: string | null;
 }
 
-const OWNER = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})";
-const NAME = "[A-Za-z0-9._-]{1,100}?";
-const REMOTES = [
-  // git@github.com:owner/name(.git)
-  new RegExp(`^git@github\\.com:(${OWNER})/(${NAME})(?:\\.git)?/?$`),
-  // ssh://git@github.com/owner/name(.git), optionally with :22
-  new RegExp(`^ssh://git@github\\.com(?::22)?/(${OWNER})/(${NAME})(?:\\.git)?/?$`),
-  // https://github.com/owner/name(.git), optionally with userinfo (a token in a remote URL is not read)
-  new RegExp(`^https://(?:[^@/]+@)?github\\.com/(${OWNER})/(${NAME})(?:\\.git)?/?$`),
-];
+/** How long (ms) one git command may take before it is given up on. */
+const GIT_TIMEOUT_MS = 5000;
 
-export function parseGitHubRemote(url: string): string | null {
-  const trimmed = url.trim();
-  for (const pattern of REMOTES) {
-    const m = pattern.exec(trimmed);
-    if (m && m[2] !== "." && m[2] !== "..") return `${m[1]}/${m[2]}`;
-  }
-  return null;
-}
+/** `owner/name` for a github.com remote, else null (lib/github-names.mjs). */
+export const parseGitHubRemote: (url: string) => string | null = repoOfRemote;
 
-function git(dir: string, args: string[]): Promise<string | null> {
-  // Looked up at every call: cheap, and a git installed mid-session is found without a restart. None: as a git that failed.
+async function git(dir: string, args: string[]): Promise<string | null> {
+  // Looked up at every call, so a git installed mid-session is found without a restart. No git reads as a failed git.
   const program = findProgram("git");
-  if (!program) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    execFile(program, ["-C", dir, ...args], { timeout: 5000, windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : stdout.trim());
-    });
-  });
+  if (!program) return null;
+  const outcome = await run(program, ["-C", dir, ...args], { timeoutMs: GIT_TIMEOUT_MS });
+  return outcome.ok ? outcome.stdout.trim() : null;
 }
 
 /**
- * `env` says which GitHub host the plugin reads. A remote is read as a repository only when it is on that host: the
- * remotes understood here are github.com's, so while RUNNERS_IO_GITHUB_API names another host they name no repository
- * (hooks/proxy.mjs readsGitHubCom). Asked of another server, `owner/name` is somebody else's repository, and its
- * answer would be reported as this one's. A remote on any other host never names one, whatever the setting.
+ * Reads the folder's repository, branch and pushed commit. A remote names a repository only when it is on the GitHub
+ * host the plugin reads (`env`, lib/proxy.mjs readsGitHubCom): asked of another server, `owner/name` is somebody
+ * else's repository, and its answer would be reported as this one's.
  */
-export async function readGitScope(dir: string, env: Record<string, string | undefined> = process.env): Promise<GitScope> {
+export async function readGitScope(
+  dir: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<GitScope> {
   const [remote, branch, upstreamUrl] = await Promise.all([
     git(dir, ["remote", "get-url", "origin"]),
     git(dir, ["branch", "--show-current"]),
@@ -101,19 +78,20 @@ function safeBranch(b: string): boolean {
 }
 
 /**
- * The commit `refs/remotes/origin/<b>` names in this clone, for each of `branches`: null for a branch with no such
- * ref. One `git for-each-ref` for all of them, never a GitHub request.
- *
- * Every git worktree of a clone shares its `refs/remotes`, so `git push` from any worktree moves the ref here, in the
- * session's folder; a `git fetch` moves it too. A change is taken for the session's own push (cadence.ts
- * OWN_PUSH_FAST_MS). null when git did not answer (no repository, a timeout), which is no reading at all.
+ * The commit `refs/remotes/origin/<b>` names in this clone for each of `branches`, null for a branch with no such
+ * ref. One `git for-each-ref`, never a GitHub request. Worktrees of a clone share `refs/remotes`, so a push from any
+ * of them moves the ref here. Returns null when git did not answer, which is no reading at all.
  */
 export async function readPushed(dir: string, branches: readonly string[]): Promise<Map<string, string | null> | null> {
   const wanted = [...new Set(branches)].filter(safeBranch);
   const out = new Map<string, string | null>(wanted.map((b) => [b, null]));
   if (wanted.length === 0) return out;
   // A pattern also matches refs below it (origin/feat matches origin/feat/x), so the answer is filtered to exact names.
-  const listed = await git(dir, ["for-each-ref", "--format=%(objectname) %(refname)", ...wanted.map((b) => `refs/remotes/origin/${b}`)]);
+  const listed = await git(dir, [
+    "for-each-ref",
+    "--format=%(objectname) %(refname)",
+    ...wanted.map((b) => `refs/remotes/origin/${b}`),
+  ]);
   if (listed === null) return null;
   for (const line of listed.split("\n")) {
     const m = /^([0-9a-f]{40}) refs\/remotes\/origin\/(.+)$/.exec(line);
@@ -123,12 +101,9 @@ export async function readPushed(dir: string, branches: readonly string[]): Prom
 }
 
 /**
- * Whether a commit is this work tree's own: its HEAD, or behind its HEAD. A new PR head that is not is
- * `pr.head_moved`: someone (another person, another session, another worktree) pushed it.
- *
- * Not "is the commit anywhere in this repository": git worktrees share one object store, so a commit made in
- * another worktree of the same clone is already present here, and an "is it present" rule misses that push.
- * null when this is not a work tree or the sha is not a sha.
+ * Whether a commit is this work tree's HEAD or behind it. A new PR head that is not is `pr.head_moved`. Ancestry is
+ * asked, not presence: worktrees share one object store, so another worktree's commit is already present here.
+ * Returns null when this is not a work tree or the sha is not a sha.
  */
 export async function inOwnHistory(dir: string, sha: string): Promise<boolean | null> {
   if (!/^[0-9a-f]{40}$/.test(sha)) return null;

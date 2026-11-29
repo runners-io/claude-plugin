@@ -1,8 +1,8 @@
 {
   "name": "runners-io",
   "displayName": "runners.io",
-  "version": "0.4.2",
-  "description": "GitHub Actions results and merge conflicts for your pull requests, read from GitHub with your own GitHub login and pushed into your Claude Code session as they happen (a Channels research preview). Works for any repository that uses GitHub Actions, with no runners.io account. It watches the pull request for your branch, and one just opened by you in the same repository; Claude subscribes to any other.",
+  "version": "0.5.0",
+  "description": "Your pull requests' GitHub Actions results and merge conflicts, read from GitHub with your own login and pushed into your Claude Code session as they happen.",
   "author": {
     "name": "runners.io",
     "url": "https://www.runners.io"
@@ -10,14 +10,7 @@
   "homepage": "https://www.runners.io/claude-code",
   "repository": "https://github.com/runners-io/claude-plugin",
   "license": "MIT",
-  "keywords": [
-    "ci",
-    "github-actions",
-    "pull-requests",
-    "runners",
-    "channels",
-    "mcp"
-  ],
+  "keywords": ["ci", "github-actions", "pull-requests", "runners", "channels", "mcp"],
   "icon": "./assets/icon.png",
   "documentationUrl": "https://www.runners.io/claude-code",
   "supportUrl": "https://www.runners.io/docs/help/support",
@@ -26,9 +19,7 @@
   "mcpServers": {
     "runners-io": {
       "command": "node",
-      "args": [
-        "${CLAUDE_PLUGIN_ROOT}/channel/dist/runners-io-channel.mjs"
-      ],
+      "args": ["${CLAUDE_PLUGIN_ROOT}/channel/dist/runners-io-channel.mjs"],
       "env": {
         "RUNNERS_IO_AUTO_SUBSCRIBE": "${user_config.auto_subscribe}",
         "RUNNERS_IO_REVIEW_REQUESTS": "${user_config.review_requests}",
@@ -40,11 +31,8 @@
     "telemetry": {
       "type": "string",
       "title": "Send runners.io an install ping and reports of the plugin's own faults",
-      "description": "on (default): once when the plugin is installed or updated, and when the plugin's own code fails, it sends runners.io a small message with no repository, path, login or token in it (the README's Telemetry section lists every field). off: it sends runners.io nothing.",
-      "options": [
-        "on",
-        "off"
-      ],
+      "description": "on (default): once when the plugin is installed or updated, and when the plugin's own code fails, it sends runners.io a small message with no repository, path, login or token in it (docs/telemetry.md lists every field). off: it sends runners.io nothing.",
+      "options": ["on", "off"],
       "default": "on"
     }
   },
@@ -57,20 +45,14 @@
           "type": "string",
           "title": "Watch the current branch's pull request automatically",
           "description": "pr: the channel watches the pull request for the branch your session's folder is on, without being asked (default). off: only the pull requests Claude subscribes to; the hook then watches nothing on its own either.",
-          "options": [
-            "pr",
-            "off"
-          ],
+          "options": ["pr", "off"],
           "default": "pr"
         },
         "review_requests": {
           "type": "string",
           "title": "Tell me when somebody asks me for a review",
           "description": "on: every few minutes the channel asks GitHub which open pull requests ask your GitHub login (or one of its teams) for a review, and tells the session about each new request. off: it does not ask (default). Every session with this on hears every request.",
-          "options": [
-            "off",
-            "on"
-          ],
+          "options": ["off", "on"],
           "default": "off"
         }
       }

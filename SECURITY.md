@@ -16,4 +16,4 @@ tags are not moved. The [releases page](https://github.com/runners-io/claude-plu
 ## What the plugin does
 
 What this plugin does with your GitHub token, and what it runs on your machine, is described under
-[Security in the README](README.md#security).
+[docs/security.md](docs/security.md).
